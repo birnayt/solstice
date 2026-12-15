@@ -7,7 +7,7 @@ from sklearn.metrics import adjusted_rand_score, roc_auc_score
 
 from solstice import SOLSTICE, SpatialComplex
 from solstice.domains import DomainModel
-from solstice.geometry import _void_pruned_knn_block
+from solstice.geometry import _void_pruned_knn_nd
 
 try:
     import torch
@@ -179,9 +179,9 @@ def test_cpu_cuda_parity_and_gpu_row_order_invariance():
 
     # Verify large-N GPU tiled builder is strictly row-order invariant AND matches CPU edge count!
     perm = rng.permutation(N)
-    e_g1, _, s0_g1, s1_g1, _, _ = _void_pruned_knn_block(coords.astype(np.float64), dec_cpu.h0, 1.8 * dec_cpu.h0, device="cuda")
-    e_g2, _, _, _, _, _ = _void_pruned_knn_block(coords[perm].astype(np.float64), dec_cpu.h0, 1.8 * dec_cpu.h0, device="cuda")
-    e_c1, _, s0_c1, s1_c1, _, _ = _void_pruned_knn_block(coords.astype(np.float64), dec_cpu.h0, 1.8 * dec_cpu.h0, device="cpu")
+    e_g1, _, s0_g1, s1_g1, _, _ = _void_pruned_knn_nd(coords.astype(np.float64), dec_cpu.h0, 1.8 * dec_cpu.h0, device="cuda")
+    e_g2, _, _, _, _, _ = _void_pruned_knn_nd(coords[perm].astype(np.float64), dec_cpu.h0, 1.8 * dec_cpu.h0, device="cuda")
+    e_c1, _, s0_c1, s1_c1, _, _ = _void_pruned_knn_nd(coords.astype(np.float64), dec_cpu.h0, 1.8 * dec_cpu.h0, device="cpu")
     assert len(e_g1) == len(e_g2), f"GPU tiled edges depend on row order: {len(e_g1)} vs {len(e_g2)}"
     assert abs(len(e_g1) - len(e_c1)) <= 2, f"GPU vs CPU tiled edge mismatch: {len(e_g1)} vs {len(e_c1)}"
     assert abs(float(np.sum(s0_g1)) - float(np.sum(s0_c1))) / float(np.sum(s0_c1)) < 0.02
@@ -211,3 +211,86 @@ def test_anndata_roundtrip_and_validation():
     # Validation guard: G=1 raises clean ValueError
     with pytest.raises(ValueError):
         SOLSTICE(device="cpu").fit(X[:, :1], coords)
+
+
+def test_native_3d_delaunay_cavity_no_flux_domains_and_svgs():
+    """Verify native 3D tetrahedral DEC (zero 2D projection): 3D spherical shells + 3D cavity no-flux + 3D SVGs."""
+    rng = np.random.default_rng(77)
+    # 3D U-shaped / layered volume with an empty horizontal 3D cleft between z=40 and z=70 for x > 30!
+    xs = np.linspace(0.0, 100.0, 12)
+    ys = np.linspace(0.0, 100.0, 12)
+    zs = np.linspace(0.0, 100.0, 12)
+    gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
+    raw = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+    raw += rng.uniform(-1.5, 1.5, size=raw.shape)
+    in_cleft = (raw[:, 0] > 32.0) & (raw[:, 2] > 38.0) & (raw[:, 2] < 66.0)
+    coords3d = raw[~in_cleft].astype(np.float64)
+    N = len(coords3d)
+
+    dec3 = SpatialComplex(coords3d, device="cpu", seed=0)
+    assert dec3.ndim == 3
+    assert dec3.operator_mode == "delaunay_dec_3d"
+
+    # 1. Exact 3D Neumann no-flux across empty 3D cleft
+    upper = (coords3d[:, 0] > 50.0) & (coords3d[:, 2] >= 66.0)
+    lower = (coords3d[:, 0] > 50.0) & (coords3d[:, 2] <= 38.0)
+    sender = (coords3d[:, 0] > 65.0) & upper
+    u3 = dec3.solve_resolvent(sender.astype(np.float64), lam=3.0 * dec3.h0)
+    spill_3d = float(np.mean(u3[lower]) / max(np.mean(u3[upper]), 1e-8))
+    assert spill_3d < 0.02, f"Expected 3D cavity no-flux spillover < 0.02, got {spill_3d:.4f}"
+
+    # 2. Native 3D domains along Z-axis (impossible if z were projected out!)
+    z_dom = (coords3d[:, 2] >= 52.0).astype(int)
+    X3 = rng.normal(0.0, 0.7, size=(N, 36)).astype(np.float32)
+    X3[z_dom == 0, :12] += 2.2
+    X3[z_dom == 1, 12:24] += 2.2
+    # Add 2 focal 3D hotspot SVGs + 10 sparse Poisson(0.05) nulls
+    d3_ctr = np.linalg.norm(coords3d - np.array([15.0, 50.0, 50.0]), axis=1)
+    X3[np.argsort(d3_ctr)[:20], 24:26] += 4.0
+    X3 = np.hstack([np.maximum(0.0, X3 + 1.5), rng.poisson(0.05, size=(N, 20)).astype(np.float32)])
+
+    m3 = SOLSTICE(device="cpu", seed=0)
+    r3 = m3.fit(X3, coords3d, n_domains=2)
+    assert adjusted_rand_score(z_dom, r3.domains) >= 0.95, "Failed to separate 3D z-layers natively!"
+
+    # 3. Native 3D calibrated SVGs (detects z-layers & 3D focal hotspot, 0 false calls on sparse nulls!)
+    svg3 = m3.find_svgs(X3, coords=coords3d)
+    assert np.mean(svg3.qvals[:24] < 0.05) == 1.0
+    assert np.mean(svg3.qvals[24:26] < 0.05) == 1.0
+    assert float(np.mean(svg3.qvals[36:] < 0.05)) <= 0.05
+
+
+def test_gpu_row_order_invariance_helper_import():
+    # Ensure _void_pruned_knn_nd symbol is exposed cleanly alongside SpatialComplex
+    from solstice.geometry import _void_pruned_knn_nd
+    assert callable(_void_pruned_knn_nd)
+
+
+def test_large_sparse_matrix_free_svd():
+    """Regression test: sparse input with N * G_sp > 1.2e8 uses matrix-free HMT SVD without crashing or densifying."""
+    rng = np.random.default_rng(31)
+    N, G = 5000, 26000  # 5000 * 26000 = 1.3e8 > 1.2e8 threshold!
+    coords = rng.uniform(0.0, 500.0, size=(N, 2)).astype(np.float32)
+    dom = (coords[:, 0] > 250.0).astype(int)
+    # Build ultra-sparse CSR matrix (density ~0.002 -> ~260k nnz, tiny RAM, >1.2e8 N*G!)
+    nnz_per_row = 50
+    rows = np.repeat(np.arange(N, dtype=np.int32), nnz_per_row)
+    cols = rng.integers(0, G, size=N * nnz_per_row, dtype=np.int32)
+    vals = rng.exponential(1.0, size=N * nnz_per_row).astype(np.float32)
+    # Inject strong domain signal on first 200 genes
+    rows_sig = np.repeat(np.arange(N, dtype=np.int32), 20)
+    cols_sig = np.where(np.repeat(dom, 20) == 0, rng.integers(0, 100, size=N * 20), rng.integers(100, 200, size=N * 20)).astype(np.int32)
+    vals_sig = np.full(N * 20, 3.0, dtype=np.float32)
+    X_sp = sp.csr_matrix(
+        (np.concatenate([vals, vals_sig]), (np.concatenate([rows, rows_sig]), np.concatenate([cols, cols_sig]))),
+        shape=(N, G),
+    )
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    dm = DomainModel(seed=0)
+    mu = np.asarray(X_sp.mean(axis=0)).ravel()
+    keep_all = np.ones(G, dtype=bool)
+    w_all = np.ones(G, dtype=np.float64)
+    # Explicitly exercise the N * G_sp > 1.2e8 matrix-free branch!
+    Z_lin, V_r, z_rms, r_use = dm._project_weighted_svd(dec, X_sp, mu, keep_all, w_all)
+    assert Z_lin.shape == (N, r_use)
+    assert np.all(np.isfinite(Z_lin))

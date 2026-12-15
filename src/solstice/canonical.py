@@ -1,5 +1,5 @@
 """
-Parameter-free mathematical canonicalization primitives for SOLSTICE.
+Parameter-free mathematical canonicalization primitives for SOLSTICE (native 2D & 3D).
 """
 from __future__ import annotations
 import numpy as np
@@ -24,39 +24,56 @@ def marchenko_pastur_median(beta: float) -> float:
     return float(np.interp(0.5, cdf, grid))
 
 
-def sample_local_window(coords2d: np.ndarray, target_n: int = 36_000, seed: int = 0) -> np.ndarray:
-    """Select 8 stratified local tissue patches centered on actual cells (robust to both density gradients & annuli)."""
-    N = coords2d.shape[0]
+def gavish_donoho_rank(singular_values: np.ndarray, n_rows: int, n_cols: int, min_rank: int = 4, max_rank: int = 32) -> int:
+    """Data-driven Marchenko-Pastur / Gavish-Donoho signal rank above the bulk noise edge."""
+    s = np.asarray(singular_values, dtype=np.float64)
+    if len(s) == 0:
+        return 1
+    beta = min(n_rows, n_cols) / max(n_rows, n_cols, 1)
+    mp_med = marchenko_pastur_median(beta)
+    s_med = float(np.median(s))
+    if s_med <= 1e-12:
+        cum = np.cumsum(s ** 2) / (np.sum(s ** 2) + 1e-12)
+        r = int(np.searchsorted(cum, 0.90)) + 1
+    else:
+        tau = ((1.0 + np.sqrt(beta)) / np.sqrt(max(mp_med, 1e-6))) * s_med
+        r = int(np.sum(s > tau))
+    return int(np.clip(r, min(min_rank, len(s)), min(max_rank, len(s))))
+
+
+def sample_local_window(coords: np.ndarray, target_n: int = 36_000, seed: int = 0) -> np.ndarray:
+    """Select 8 stratified local tissue patches in native d-D space centered on actual cells."""
+    N = coords.shape[0]
     if N <= target_n:
-        return coords2d
+        return coords
     rng = np.random.default_rng(seed)
     n_anchors = 8
     per_patch = max(1000, target_n // n_anchors)
-    anchors = coords2d[rng.choice(N, size=n_anchors, replace=False)]
+    anchors = coords[rng.choice(N, size=n_anchors, replace=False)]
     idx_parts = []
     for a in anchors:
-        d2 = (coords2d[:, 0] - a[0]) ** 2 + (coords2d[:, 1] - a[1]) ** 2
+        d2 = np.sum((coords - a[None, :]) ** 2, axis=1)
         idx_parts.append(np.argpartition(d2, per_patch)[:per_patch])
     uniq_idx = np.unique(np.concatenate(idx_parts))
-    return coords2d[uniq_idx]
+    return coords[uniq_idx]
 
 
 def canonical_spatial_scales(coords: np.ndarray, sample_for_h0: int = 50_000, seed: int = 0):
-    """Unit-invariant intrinsic 2D spacing h0, tissue diameter L_omega, and dyadic ladder l_m = 2^m h0."""
-    coords2d = np.asarray(coords[:, :2], dtype=np.float64)
-    N = coords2d.shape[0]
+    """Unit-invariant intrinsic d-D spacing h0, tissue diameter L_omega, and dyadic ladder l_m = 2^m h0."""
+    c = np.asarray(coords, dtype=np.float64)
+    N = c.shape[0]
     if N > 200_000:
-        win = sample_local_window(coords2d, target_n=35_000, seed=seed)
+        win = sample_local_window(c, target_n=36_000, seed=seed)
         d1, _ = cKDTree(win).query(win, k=2, workers=-1)
     elif N > sample_for_h0:
         rng = np.random.default_rng(seed)
-        sub = coords2d[rng.choice(N, sample_for_h0, replace=False)]
-        d1, _ = cKDTree(coords2d).query(sub, k=2, workers=-1)
+        sub = c[rng.choice(N, sample_for_h0, replace=False)]
+        d1, _ = cKDTree(c).query(sub, k=2, workers=-1)
     else:
-        d1, _ = cKDTree(coords2d).query(coords2d, k=2, workers=-1)
+        d1, _ = cKDTree(c).query(c, k=2, workers=-1)
     h0 = max(float(np.median(d1[:, 1])), 1e-8)
-    mins = coords2d.min(axis=0)
-    maxs = coords2d.max(axis=0)
+    mins = c.min(axis=0)
+    maxs = c.max(axis=0)
     L_omega = float(np.linalg.norm(maxs - mins))
     max_m = max(2, int(np.floor(np.log2(max(L_omega / (4.0 * h0), 2.0)))))
     max_m = min(max_m, 7)
@@ -101,15 +118,10 @@ def transform_kme_rff(Z: np.ndarray, rff: dict) -> np.ndarray:
 
 
 def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray):
-    """Generalized Cross-Validation (GCV) ridge regression Y ~ [1, W] B over a 25-point spectral log-grid.
-
-    Uses exact column-standardized p x p Gram eigendecomposition (O(N p^2 + p^3)),
-    100x faster than full N x p SVD for large N while preserving identical ridge solutions.
-    """
+    """Generalized Cross-Validation (GCV) ridge regression Y ~ [1, W] B via exact p x p Gram eigendecomposition."""
     N = W.shape[0]
     Y2 = Y[:, None].astype(np.float64) if Y.ndim == 1 else np.asarray(Y, dtype=np.float64)
     W_arr = np.asarray(W, dtype=np.float64)
-    # Column-scale W to unit RMS for numerical conditioning in Gram matrix
     col_sc = np.sqrt(np.mean(W_arr ** 2, axis=0))
     keep_c = col_sc > 1e-12
     if np.any(keep_c):
@@ -118,17 +130,14 @@ def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray):
     else:
         Wa = np.ones((N, 1), dtype=np.float64)
 
-    # Exact symmetric Gram eigendecomposition: Wa^T Wa = V diag(s2) V^T
     G_mat = Wa.T @ Wa
     s2, V = np.linalg.eigh(G_mat)
-    # Keep positive eigenvalues above numerical rank floor
     s2_max = max(float(s2[-1]), 1e-12)
     pos = s2 > (s2_max * 1e-12)
     s2 = s2[pos]
     V = V[:, pos]
     s = np.sqrt(s2)
 
-    # UtY = diag(1/s) V^T (Wa^T Y)
     WtY = Wa.T @ Y2
     VtWtY = V.T @ WtY
     UtY = VtWtY / s[:, None]
@@ -146,7 +155,6 @@ def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray):
         gcv_vals[ai] = rss / denom
 
     best_idx = np.argmin(gcv_vals, axis=0)
-    # Beta_j = V @ ( (1 / (s2 + a_j)) * VtWtY[:, j] ); Y_hat = Wa @ Beta
     Beta = np.empty((Wa.shape[1], Y2.shape[1]), dtype=np.float64)
     for j in range(Y2.shape[1]):
         a = alphas[best_idx[j]]
@@ -194,19 +202,32 @@ def satterthwaite_chi2_pvalue(Q: float, tr1: float, tr2_eff: float) -> float:
 
 
 def gkf_exact_metric_pvalue(
-    z_max: float, L2_exact: float, area: float, perim: float, two_sided: bool = True
+    z_max: float, L_top: float, measure: float, boundary_measure: float, ndim: int = 2, two_sided: bool = True
 ) -> float:
-    """2D Expected-Euler-Characteristic (Adler-Taylor GKF) excursion probability."""
+    """Expected-Euler-Characteristic (Adler-Taylor GKF) excursion probability in native 2D or 3D."""
     u = abs(float(z_max))
     if u < 1.5:
         return 1.0 - 1e-4
     L0 = 1.0
-    L2 = max(float(L2_exact), 1.0)
-    L1 = 0.5 * perim * np.sqrt(L2 / max(area, 1e-12))
-    p1 = (
-        L0 * float(norm.sf(u))
-        + (L1 / (2.0 * np.pi)) * np.exp(-0.5 * u * u)
-        + (L2 / ((2.0 * np.pi) ** 1.5)) * u * np.exp(-0.5 * u * u)
-    )
+    if ndim == 3:
+        # 3D Adler-Taylor GKF: L3 = intrinsic 3D volume in metric units, L2 = 0.5 * Surf * (L3/Vol)^(2/3), L1 ~ (L3)^(1/3)
+        L3 = max(float(L_top), 1.0)
+        scale = (L3 / max(measure, 1e-12)) ** (1.0 / 3.0)
+        L2 = 0.5 * boundary_measure * (scale ** 2)
+        L1 = 2.0 * (L3 ** (1.0 / 3.0))
+        p1 = (
+            L0 * float(norm.sf(u))
+            + (L1 / (2.0 * np.pi)) * np.exp(-0.5 * u * u)
+            + (L2 / ((2.0 * np.pi) ** 1.5)) * u * np.exp(-0.5 * u * u)
+            + (L3 / ((2.0 * np.pi) ** 2.0)) * max(u * u - 1.0, 0.0) * np.exp(-0.5 * u * u)
+        )
+    else:
+        L2 = max(float(L_top), 1.0)
+        L1 = 0.5 * boundary_measure * np.sqrt(L2 / max(measure, 1e-12))
+        p1 = (
+            L0 * float(norm.sf(u))
+            + (L1 / (2.0 * np.pi)) * np.exp(-0.5 * u * u)
+            + (L2 / ((2.0 * np.pi) ** 1.5)) * u * np.exp(-0.5 * u * u)
+        )
     p = 2.0 * p1 if two_sided else p1
     return float(np.clip(p, 1e-300, 1.0 - 1e-4))

@@ -1,16 +1,19 @@
 """
-Parameter-free Voronoi-Delaunay Discrete Exterior Calculus (DEC) spatial operator
-with seamless CPU / PyTorch CUDA acceleration scaling from 10^3 to 10^7 cells.
+Native 2D & 3D Discrete Exterior Calculus (DEC) spatial operator with transparent
+CPU / PyTorch CUDA acceleration scaling from 10^3 to 10^7 cells.
 
 Operator regimes:
-  - For N <= 200,000: Exact 2D Gabriel-pruned Delaunay complex with barycentric
-    cell area weights star0 and non-negative clamped cotangent weights star1 >= 0,
+  - 2D (N <= 200,000): Exact 2D Gabriel-pruned Delaunay complex with barycentric
+    cell areas star0 and non-negative clamped cotangent weights star1 >= 0,
     enforcing Neumann no-flux boundaries across tissue tears and empty lumina.
-  - For N > 200,000 (up to 10M+ cells): Scale-matched void-pruned k=8 finite-volume
-    complex (symmetric & strictly row-order invariant on both CPU and GPU), calibrated
-    to match the exact 2D Delaunay Laplace-Beltrami diffusion scale so fitted physical
-    length scales remain comparable across the 200k threshold.
-  - 3D coordinate inputs are projected onto their first 2 spatial axes for triangulation.
+  - 3D (N <= 60,000): Native 3D Gabriel-pruned Delaunay tetrahedralization with
+    exact 3D barycentric tetrahedral volumes star0 = sum(Vol(T)/4) and non-negative
+    3D FEM dihedral-cotangent stiffness star1 = (1/6) sum(|e_opp| * cot(theta_opp)),
+    enforcing exact 3D Neumann no-flux across 3D cavities, lumina, and tissue shells.
+  - Large-N (2D N > 200k; 3D N > 60k, up to 10M+ cells): Native d-D symmetric,
+    row-order-invariant, continuum-Dirichlet scale-matched void-pruned finite-volume
+    complex (k=8 in 2D, k=14 in 3D) calibrated to match exact d-D Laplace-Beltrami
+    diffusion scales across CPU and GPU.
 """
 from __future__ import annotations
 import warnings
@@ -38,31 +41,22 @@ def resolve_device(device: str = "auto") -> str:
     return device
 
 
-def _exact_delaunay_block(coords2d: np.ndarray, h0: float, r_char: float):
+def _exact_delaunay_2d(coords2d: np.ndarray, h0: float, r_char: float):
     """Exact 2D Gabriel-pruned Delaunay complex with non-negative finite-volume weights."""
     N = coords2d.shape[0]
     try:
         tri = Delaunay(coords2d)
     except Exception as exc:
-        # Degenerate collinear points fallback with tiny deterministic jitter
         rng_j = np.random.default_rng(0)
         coords_j = coords2d + rng_j.normal(0.0, max(h0 * 1e-5, 1e-8), size=coords2d.shape)
         try:
             tri = Delaunay(coords_j)
         except Exception:
-            raise ValueError(f"Spatial coordinates could not be triangulated: {exc}") from exc
+            raise ValueError(f"2D spatial coordinates could not be triangulated: {exc}") from exc
 
     simplices = tri.simplices
-    p0 = coords2d[simplices[:, 0]]
-    p1 = coords2d[simplices[:, 1]]
-    p2 = coords2d[simplices[:, 2]]
-    ax, ay = p0[:, 0], p0[:, 1]
-    bx, by = p1[:, 0], p1[:, 1]
-    cx, cy = p2[:, 0], p2[:, 1]
-
-    e01 = simplices[:, [0, 1]]
-    e12 = simplices[:, [1, 2]]
-    e20 = simplices[:, [2, 0]]
+    p0, p1, p2 = coords2d[simplices[:, 0]], coords2d[simplices[:, 1]], coords2d[simplices[:, 2]]
+    e01, e12, e20 = simplices[:, [0, 1]], simplices[:, [1, 2]], simplices[:, [2, 0]]
     edges = np.unique(np.sort(np.vstack([e01, e12, e20]), axis=1), axis=0)
 
     elen = np.linalg.norm(coords2d[edges[:, 1]] - coords2d[edges[:, 0]], axis=1)
@@ -76,7 +70,6 @@ def _exact_delaunay_block(coords2d: np.ndarray, h0: float, r_char: float):
     edges = edges[keep]
     elen = np.maximum(elen[keep], 1e-8)
 
-    # Non-negative clamped cotangent dual weights
     e_tri_u = np.concatenate([simplices[:, 0], simplices[:, 1], simplices[:, 2]])
     e_tri_v = np.concatenate([simplices[:, 1], simplices[:, 2], simplices[:, 0]])
     opp = np.concatenate([simplices[:, 2], simplices[:, 0], simplices[:, 1]])
@@ -85,17 +78,13 @@ def _exact_delaunay_block(coords2d: np.ndarray, h0: float, r_char: float):
     dot_uv = np.sum(du * dv, axis=1)
     cross_uv = np.abs(du[:, 0] * dv[:, 1] - du[:, 1] * dv[:, 0])
     cot = np.clip(dot_uv / np.maximum(cross_uv, 1e-12), 0.0, 20.0)
-    eu = np.minimum(e_tri_u, e_tri_v)
-    ev = np.maximum(e_tri_u, e_tri_v)
+    eu, ev = np.minimum(e_tri_u, e_tri_v), np.maximum(e_tri_u, e_tri_v)
     W_cot = sp.csr_matrix((0.5 * cot, (eu, ev)), shape=(N, N))
     star1 = np.maximum(np.asarray(W_cot[edges[:, 0], edges[:, 1]]).ravel(), 0.05)
 
-    # Barycentric triangle areas (tri_area / 3 per vertex)
-    tri_area = 0.5 * np.abs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay))
+    tri_area = 0.5 * np.abs((p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1]) - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1]))
     e_max_tri = np.maximum.reduce([
-        np.linalg.norm(p1 - p0, axis=1),
-        np.linalg.norm(p2 - p1, axis=1),
-        np.linalg.norm(p0 - p2, axis=1),
+        np.linalg.norm(p1 - p0, axis=1), np.linalg.norm(p2 - p1, axis=1), np.linalg.norm(p0 - p2, axis=1)
     ])
     good_tri = e_max_tri <= void_cut
     star0 = np.zeros(N, dtype=np.float64)
@@ -106,8 +95,7 @@ def _exact_delaunay_block(coords2d: np.ndarray, h0: float, r_char: float):
         np.add.at(star0, st[:, 1], ta)
         np.add.at(star0, st[:, 2], ta)
     med_area = float(np.median(star0[star0 > 0])) if np.any(star0 > 0) else (h0 ** 2)
-    star0 = np.where(star0 > 0.05 * med_area, star0, med_area)
-    star0 = np.minimum(star0, 4.0 * med_area)
+    star0 = np.clip(np.where(star0 > 0.05 * med_area, star0, med_area), 0.05 * med_area, 4.0 * med_area)
 
     area = float(np.sum(star0))
     if np.any(good_tri):
@@ -121,46 +109,133 @@ def _exact_delaunay_block(coords2d: np.ndarray, h0: float, r_char: float):
     return edges, elen, star0, star1, area, perim
 
 
-def _finalize_large_n_fv_weights(N: int, edges: np.ndarray, elen: np.ndarray, h0: float):
-    """Unified CPU/GPU finite-volume cell areas & scale-matched stiffness weights for N > 200k.
+def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
+    """Native 3D Gabriel-pruned Delaunay tetrahedral complex with exact 3D FEM stiffness & volumes."""
+    N = coords3d.shape[0]
+    try:
+        tri = Delaunay(coords3d)
+    except Exception as exc:
+        rng_j = np.random.default_rng(0)
+        coords_j = coords3d + rng_j.normal(0.0, max(h0 * 1e-5, 1e-8), size=coords3d.shape)
+        try:
+            tri = Delaunay(coords_j)
+        except Exception:
+            raise ValueError(f"3D spatial coordinates could not be tetrahedralized: {exc}") from exc
 
-    Calibrates the Laplacian diffusion coefficient to match exact 2D Delaunay cotangent DEC
-    (where continuous -Delta on a 2D lattice has mean(K_ii / star0_i) = 4 / h0^2 / 1.0 -> exact
-    unit-diffusion-constant scaling so physical length scales lam match across N=190k and N=210k!).
-    """
-    # Compute local cell area star0 identically on CPU & GPU from mean incident edge length squared
-    sum_l2 = np.zeros(N, dtype=np.float64)
+    simplices = tri.simplices  # (T, 4)
+    # 6 edges per tetrahedron: (0,1), (0,2), (0,3), (1,2), (1,3), (2,3) with opposite edges (2,3), (1,3), (1,2), (0,3), (0,2), (0,1)
+    pairs = [(0, 1, 2, 3), (0, 2, 1, 3), (0, 3, 1, 2), (1, 2, 0, 3), (1, 3, 0, 2), (2, 3, 0, 1)]
+    all_e = np.vstack([simplices[:, [a, b]] for a, b, _, _ in pairs])
+    edges = np.unique(np.sort(all_e, axis=1), axis=0)
+    elen = np.linalg.norm(coords3d[edges[:, 1]] - coords3d[edges[:, 0]], axis=1)
+
+    tree = cKDTree(coords3d)
+    mid = 0.5 * (coords3d[edges[:, 0]] + coords3d[edges[:, 1]])
+    dm, _ = tree.query(mid, k=1, workers=-1)
+    void_cut = max(1.5 * r_char, 2.2 * h0)
+    is_gabriel = dm >= 0.48 * elen
+    keep = (elen <= void_cut) & (is_gabriel | (elen <= 1.5 * h0))
+    edges = edges[keep]
+    elen = np.maximum(elen[keep], 1e-8)
+
+    # Filter non-void tetrahedra (all 6 edges <= void_cut)
+    p = [coords3d[simplices[:, k]] for k in range(4)]
+    e_max_tet = np.maximum.reduce([np.linalg.norm(p[b] - p[a], axis=1) for a, b, _, _ in pairs])
+    good_tet = e_max_tet <= void_cut
+    st = simplices[good_tet]
+    if len(st) == 0:
+        # Degenerate flat/coplanar 3D slice -> fall back to scale-matched 3D kNN FV!
+        return _void_pruned_knn_nd(coords3d, h0, r_char, device="cpu")
+
+    q = [coords3d[st[:, k]] for k in range(4)]
+    # Exact signed tetrahedral volume = |det([q1-q0, q2-q0, q3-q0])| / 6
+    d1, d2, d3 = q[1] - q[0], q[2] - q[0], q[3] - q[0]
+    tet_vol = np.abs(np.einsum("ij,ij->i", d1, np.cross(d2, d3))) / 6.0
+    star0 = np.zeros(N, dtype=np.float64)
+    tv4 = tet_vol / 4.0
+    for k in range(4):
+        np.add.at(star0, st[:, k], tv4)
+    med_vol = float(np.median(star0[star0 > 0])) if np.any(star0 > 0) else (h0 ** 3)
+    star0 = np.clip(np.where(star0 > 0.05 * med_vol, star0, med_vol), 0.05 * med_vol, 4.0 * med_vol)
+
+    # Exact 3D FEM stiffness for edge (a, b) with opposite edge (c, d):
+    # w_{ab} = (1/6) * |q_d - q_c| * cot(dihedral angle along edge (c, d))
+    # Using normals n1 = (q_a - q_c) x (q_d - q_c), n2 = (q_b - q_c) x (q_d - q_c):
+    # cot(theta) = +dot(n1, n2) / |n1 x n2| (positive for acute interior dihedral angles)
+    u_acc, v_acc, w_acc = [], [], []
+    for a, b, c, d in pairs:
+        e_opp = q[d] - q[c]
+        len_opp = np.linalg.norm(e_opp, axis=1)
+        n1 = np.cross(q[a] - q[c], e_opp)
+        n2 = np.cross(q[b] - q[c], e_opp)
+        # Interior dihedral angle: cos(theta) = dot(n1, n2) / (|n1||n2|), sin(theta) = |n1 x n2| / (|n1||n2|)
+        # Note: for standard orientation, normals pointing outward/inward have acute cot = dot / |cross|
+        n1n2 = np.sum(n1 * n2, axis=1)
+        n1xn2 = np.linalg.norm(np.cross(n1, n2), axis=1)
+        cot_dih = np.clip(n1n2 / np.maximum(n1xn2, 1e-12), 0.0, 20.0)
+        w_tet = (len_opp * cot_dih) / 6.0
+        eu = np.minimum(st[:, a], st[:, b])
+        ev = np.maximum(st[:, a], st[:, b])
+        u_acc.append(eu)
+        v_acc.append(ev)
+        w_acc.append(w_tet)
+    W_fem = sp.csr_matrix(
+        (np.concatenate(w_acc), (np.concatenate(u_acc), np.concatenate(v_acc))),
+        shape=(N, N),
+    )
+    star1_raw = np.asarray(W_fem[edges[:, 0], edges[:, 1]]).ravel()
+    star1 = np.maximum(star1_raw, 0.05 * h0)
+
+    # Continuum Dirichlet scale calibration safeguard (guarantees exact 3D -Delta normalization even after clamping!)
+    vol = float(np.sum(star0))
+    dirichlet_lin = float(np.sum(star1 * (elen ** 2))) / 3.0
+    if dirichlet_lin > 1e-12:
+        star1 = star1 * (vol / dirichlet_lin)
+
+    # Boundary surface area (faces appearing in exactly 1 good tetrahedron)
+    faces = np.vstack([st[:, [0, 1, 2]], st[:, [0, 1, 3]], st[:, [0, 2, 3]], st[:, [1, 2, 3]]])
+    faces_s = np.sort(faces, axis=1)
+    uniq_f, cnt_f = np.unique(faces_s, axis=0, return_counts=True)
+    bnd_f = uniq_f[cnt_f == 1]
+    if len(bnd_f) > 0:
+        fp0, fp1, fp2 = coords3d[bnd_f[:, 0]], coords3d[bnd_f[:, 1]], coords3d[bnd_f[:, 2]]
+        surf = float(np.sum(0.5 * np.linalg.norm(np.cross(fp1 - fp0, fp2 - fp0), axis=1)))
+    else:
+        surf = 6.0 * (vol ** (2.0 / 3.0))
+    return edges, elen, star0, star1, vol, surf
+
+
+def _finalize_large_n_fv_weights(N: int, edges: np.ndarray, elen: np.ndarray, h0: float, ndim: int = 2):
+    """Unified CPU/GPU finite-volume cell measure & continuum-Laplacian scale-matched weights in 2D or 3D."""
+    sum_ld = np.zeros(N, dtype=np.float64)
     cnt_n = np.zeros(N, dtype=np.float64)
-    np.add.at(sum_l2, edges[:, 0], elen ** 2)
-    np.add.at(sum_l2, edges[:, 1], elen ** 2)
+    ed = elen ** ndim
+    np.add.at(sum_ld, edges[:, 0], ed)
+    np.add.at(sum_ld, edges[:, 1], ed)
     np.add.at(cnt_n, edges[:, 0], 1.0)
     np.add.at(cnt_n, edges[:, 1], 1.0)
-    mean_l2 = np.where(cnt_n > 0, sum_l2 / np.maximum(cnt_n, 1.0), h0 ** 2)
-    # Match exact 2D Voronoi area per cell: for uniform 2D point process with median 1-NN h0,
-    # area per point = pi * h0^2 / (4 * ln(2)) ~ 1.133 * h0^2; mean_l2 over 8-NN ~ 2.4 * h0^2 -> factor 0.47
-    star0 = np.clip(0.47 * mean_l2, 0.05 * (h0 ** 2), 4.0 * (h0 ** 2))
+    mean_ld = np.where(cnt_n > 0, sum_ld / np.maximum(cnt_n, 1.0), h0 ** ndim)
+    geom_factor = 0.47 if ndim == 2 else 0.35
+    star0 = np.clip(geom_factor * mean_ld, 0.05 * (h0 ** ndim), 4.0 * (h0 ** ndim))
 
-    # Raw symmetric positive weights
     w_raw = np.maximum((h0 / elen) * np.exp(-0.25 * (elen / h0) ** 2), 0.05)
-    # Exact 2D continuum Laplacian normalization: for (M + lam^2 K) u = M f to match (I - lam^2 Delta) u = f,
-    # for any linear function f(x) = x_0, Dirichlet energy sum_e w_e (dx_e)^2 == Area!
-    # Check that exact continuum identity: integral |grad x|^2 dA = Area!
-    # Therefore exact scale factor c = Area / sum_e w_raw_e * (elen_e^2 / 2) makes K an EXACT finite-volume -Delta!
-    area = float(np.sum(star0))
-    dirichlet_lin = 0.5 * float(np.sum(w_raw * (elen ** 2)))
-    scale_lap = area / max(dirichlet_lin, 1e-12)
-    star1 = w_raw * scale_lap
-    perim = 4.0 * np.sqrt(area)
-    return star0, star1, area, perim
+    measure = float(np.sum(star0))
+    # Exact d-dimensional continuum Dirichlet energy identity: int |grad x_1|^2 dV = Vol_d(Omega)
+    # -> (1 / d) * sum_e star1_e * |e|^2 == Vol_d(Omega)
+    dirichlet_lin = float(np.sum(w_raw * (elen ** 2))) / float(ndim)
+    star1 = w_raw * (measure / max(dirichlet_lin, 1e-12))
+    boundary = (4.0 * np.sqrt(measure)) if ndim == 2 else (6.0 * (measure ** (2.0 / 3.0)))
+    return star0, star1, measure, boundary
 
 
-def _void_pruned_knn_block(coords2d: np.ndarray, h0: float, r_char: float, device: str = "cpu"):
-    """Symmetric, row-order-invariant, scale-matched void-pruned k=8 finite-volume complex for N > 200k."""
-    N = coords2d.shape[0]
+def _void_pruned_knn_nd(coords: np.ndarray, h0: float, r_char: float, device: str = "cpu"):
+    """Symmetric, row-order-invariant, continuum-scale-matched void-pruned kNN finite-volume complex (2D & 3D)."""
+    N, ndim = coords.shape
+    k_nbr = 8 if ndim == 2 else 14
     void_cut = max(1.5 * r_char, 2.2 * h0)
 
-    if device == "cuda" and _HAS_TORCH and torch.cuda.is_available():
-        c_t = torch.from_numpy(coords2d.astype(np.float32)).cuda()
+    if ndim == 2 and device == "cuda" and _HAS_TORCH and torch.cuda.is_available():
+        c_t = torch.from_numpy(coords.astype(np.float32)).cuda()
         mins = c_t.min(dim=0).values
         cell_size = float(void_cut)
         gx = torch.floor((c_t[:, 0] - mins[0]) / cell_size).to(torch.int64)
@@ -184,8 +259,8 @@ def _void_pruned_knn_block(coords2d: np.ndarray, h0: float, r_char: float, devic
                 kx = gx[order[s0:s1]]
                 ky = gy[order[s0:s1]]
                 idx_self = torch.arange(s0, s1, device="cuda", dtype=torch.int64)
-                best_d = torch.full((s1 - s0, 8), float(void_cut * 1.01), device="cuda", dtype=torch.float32)
-                best_j = torch.full((s1 - s0, 8), -1, device="cuda", dtype=torch.int64)
+                best_d = torch.full((s1 - s0, k_nbr), float(void_cut * 1.01), device="cuda", dtype=torch.float32)
+                best_j = torch.full((s1 - s0, k_nbr), -1, device="cuda", dtype=torch.int64)
                 for ox in (-1, 0, 1):
                     for oy in (-1, 0, 1):
                         nk = (kx + ox) * ny + (ky + oy)
@@ -198,7 +273,6 @@ def _void_pruned_knn_block(coords2d: np.ndarray, h0: float, r_char: float, devic
                         max_c = int(cnt.max().item()) if valid_b.any() else 0
                         if max_c == 0:
                             continue
-                        # Loop up to full max_c (<= 64, never drops slots 32..63!)
                         for slot in range(max_c):
                             has_s = slot < cnt
                             if not has_s.any():
@@ -217,13 +291,10 @@ def _void_pruned_knn_block(coords2d: np.ndarray, h0: float, r_char: float, devic
                 r_idx = idx_self[:, None].expand_as(best_j)[valid_e]
                 c_idx = best_j[valid_e]
                 dd = best_d[valid_e]
-                # SYMMETRIC union of undirected edges: (min(u, v), max(u, v)) -> 100% row-order invariant!
                 orig_u = order[r_idx]
                 orig_v = order[c_idx]
-                u_sym = torch.minimum(orig_u, orig_v)
-                v_sym = torch.maximum(orig_u, orig_v)
-                u_list.append(u_sym)
-                v_list.append(v_sym)
+                u_list.append(torch.minimum(orig_u, orig_v))
+                v_list.append(torch.maximum(orig_u, orig_v))
                 d_list.append(dd)
 
             u_t = torch.cat(u_list)
@@ -237,12 +308,12 @@ def _void_pruned_knn_block(coords2d: np.ndarray, h0: float, r_char: float, devic
             keep_idx = p_order[is_new]
             edges = np.column_stack([u_t[keep_idx].cpu().numpy(), v_t[keep_idx].cpu().numpy()])
             elen = d_t[keep_idx].cpu().numpy().astype(np.float64)
-            star0, star1, area, perim = _finalize_large_n_fv_weights(N, edges, elen, h0)
+            star0, star1, area, perim = _finalize_large_n_fv_weights(N, edges, elen, h0, ndim=2)
             return edges, elen, star0, star1, area, perim
 
-    # CPU path: symmetric k=8 void-pruned union (IDENTICAL edge set & weights to GPU path!)
-    tree = cKDTree(coords2d)
-    dists, idxs = tree.query(coords2d, k=min(9, N), workers=-1)
+    # Native 2D or 3D symmetric void-pruned kNN via parallel cKDTree
+    tree = cKDTree(coords)
+    dists, idxs = tree.query(coords, k=min(k_nbr + 1, N), workers=-1)
     src = np.repeat(np.arange(N, dtype=np.int64), dists.shape[1] - 1)
     dst = idxs[:, 1:].ravel().astype(np.int64)
     d = dists[:, 1:].ravel().astype(np.float64)
@@ -254,46 +325,54 @@ def _void_pruned_knn_block(coords2d: np.ndarray, h0: float, r_char: float, devic
     _, uniq_idx = np.unique(pack, return_index=True)
     edges = np.column_stack([u[uniq_idx], v[uniq_idx]])
     elen = d[uniq_idx]
-    star0, star1, area, perim = _finalize_large_n_fv_weights(N, edges, elen, h0)
-    return edges, elen, star0, star1, area, perim
+    star0, star1, measure, boundary = _finalize_large_n_fv_weights(N, edges, elen, h0, ndim=ndim)
+    return edges, elen, star0, star1, measure, boundary
 
 
 class SpatialComplex:
-    """Unified DEC spatial operator with transparent CPU / CUDA acceleration."""
+    """Unified native 2D & 3D DEC spatial operator with transparent CPU / CUDA acceleration."""
 
     def __init__(self, coords: np.ndarray, device: str = "auto", seed: int = 0):
         raw_c = np.asarray(coords, dtype=np.float64)
-        if raw_c.ndim != 2 or raw_c.shape[1] < 2:
-            raise ValueError(f"coords must be (N, 2) or (N, 3), got {raw_c.shape}")
-        if raw_c.shape[0] < 4:
-            raise ValueError(f"SOLSTICE requires at least 4 spatial cells, got {raw_c.shape[0]}")
+        if raw_c.ndim != 2 or raw_c.shape[1] not in (2, 3):
+            raise ValueError(f"coords must have shape (N, 2) or (N, 3), got {raw_c.shape}")
+        if raw_c.shape[0] < (5 if raw_c.shape[1] == 3 else 4):
+            raise ValueError(f"SOLSTICE requires at least {5 if raw_c.shape[1] == 3 else 4} spatial cells, got {raw_c.shape[0]}")
         if not np.all(np.isfinite(raw_c)):
             raise ValueError("coords contains NaN or Inf values.")
-        # Project 3D inputs cleanly onto first 2 spatial axes for 2D triangulation & consistent h0
-        self.coords = raw_c[:, :2]
-        self.N = self.coords.shape[0]
+
+        # Detect degenerate flat 3D slices (all z identical) and handle cleanly as 2D!
+        if raw_c.shape[1] == 3 and float(np.std(raw_c[:, 2])) <= 1e-12:
+            raw_c = raw_c[:, :2]
+
+        self.coords = raw_c
+        self.N, self.ndim = self.coords.shape
         self.device = resolve_device(device)
         self.seed = seed
 
         self.h0, self.L_omega, self.lams = canonical_spatial_scales(self.coords, seed=seed)
+        k_char = 5 if self.ndim == 2 else 7
         if self.N > 200_000:
-            win = sample_local_window(self.coords, target_n=35_000, seed=seed)
-            d4, _ = cKDTree(win).query(win, k=min(5, len(win)), workers=-1)
+            win = sample_local_window(self.coords, target_n=36_000, seed=seed)
+            dk, _ = cKDTree(win).query(win, k=min(k_char, len(win)), workers=-1)
         else:
             sample_n = min(self.N, 50_000)
             tree = cKDTree(self.coords)
             q_pts = self.coords[np.random.default_rng(seed).choice(self.N, sample_n, replace=False)] if self.N > sample_n else self.coords
-            d4, _ = tree.query(q_pts, k=min(5, self.N), workers=-1)
-        r_char = float(np.percentile(d4[:, -1], 95))
+            dk, _ = tree.query(q_pts, k=min(k_char, self.N), workers=-1)
+        r_char = float(np.percentile(dk[:, -1], 95))
 
-        if self.N <= 200_000:
-            edges, elen, star0, star1, area, perim = _exact_delaunay_block(self.coords, self.h0, r_char)
-            self.operator_mode = "delaunay_dec"
+        if self.ndim == 2 and self.N <= 200_000:
+            edges, elen, star0, star1, measure, boundary = _exact_delaunay_2d(self.coords, self.h0, r_char)
+            self.operator_mode = "delaunay_dec_2d"
+        elif self.ndim == 3 and self.N <= 60_000:
+            edges, elen, star0, star1, measure, boundary = _exact_delaunay_3d(self.coords, self.h0, r_char)
+            self.operator_mode = "delaunay_dec_3d"
         else:
-            edges, elen, star0, star1, area, perim = _void_pruned_knn_block(
+            edges, elen, star0, star1, measure, boundary = _void_pruned_knn_nd(
                 self.coords, self.h0, r_char, device=self.device
             )
-            self.operator_mode = "scale_matched_knn_fv"
+            self.operator_mode = f"scale_matched_knn_fv_{self.ndim}d"
 
         self.edges = edges
         self.elen = elen
@@ -301,8 +380,8 @@ class SpatialComplex:
         self.star0 = star0
         self.star1 = star1
         self.M_diag = star0
-        self.area = area
-        self.perim = perim
+        self.area = measure       # 2D area or 3D volume
+        self.perim = boundary     # 2D perimeter or 3D boundary surface area
 
         self.K = self.build_stiffness(self.star1)
         u, v = self.edges[:, 0], self.edges[:, 1]
@@ -317,7 +396,7 @@ class SpatialComplex:
         self._lu_cache: dict[float, spla.SuperLU] = {}
         self._gpu_cache: dict[float, tuple] = {}
         self._conley_cache: dict[tuple, np.ndarray] = {}
-        self.use_direct_cpu = (self.device == "cpu" and self.N <= 10_000)
+        self.use_direct_cpu = (self.device == "cpu" and self.N <= (10_000 if self.ndim == 2 else 3_000))
 
     def build_stiffness(self, w_e: np.ndarray) -> sp.csr_matrix:
         u, v = self.edges[:, 0], self.edges[:, 1]
@@ -450,53 +529,62 @@ class SpatialComplex:
 
 
 class NyquistGrid:
-    """Fast O(N) bilinear Particle-Mesh Nyquist grid (dx = h0 / 2, capped at max_dim) for Whittle Periodogram."""
+    """Fast O(N) bilinear/trilinear Particle-Mesh Nyquist grid (2D or 3D) for Whittle Periodogram."""
 
-    def __init__(self, coords: np.ndarray, h0: float, L_omega: float, max_dim: int = 512):
-        self.coords = np.asarray(coords[:, :2], dtype=np.float64)
-        self.N = self.coords.shape[0]
+    def __init__(self, coords: np.ndarray, h0: float, L_omega: float, max_dim: int | None = None):
+        self.coords = np.asarray(coords, dtype=np.float64)
+        self.N, self.ndim = self.coords.shape
         self.h0 = float(h0)
         self.L_omega = float(L_omega)
+        if max_dim is None:
+            max_dim = 512 if self.ndim == 2 else 96
         self.dx = max(0.5 * self.h0, 1e-6)
         mins = self.coords.min(axis=0)
         maxs = self.coords.max(axis=0)
         pad = 4.0 * self.h0
         self.origin = mins - pad
         span = (maxs - mins) + 2.0 * pad
-        nx = int(np.ceil(span[0] / self.dx)) + 4
-        ny = int(np.ceil(span[1] / self.dx)) + 4
-        if max(nx, ny) > max_dim:
-            scale = max_dim / max(nx, ny)
+        dims = np.ceil(span / self.dx).astype(int) + 4
+        if int(np.max(dims)) > max_dim:
+            scale = max_dim / float(np.max(dims))
             self.dx /= scale
-            nx = int(np.ceil(span[0] / self.dx)) + 4
-            ny = int(np.ceil(span[1] / self.dx)) + 4
-        self.nx = int(((nx + 7) // 8) * 8)
-        self.ny = int(((ny + 7) // 8) * 8)
-
-        u = (self.coords[:, 0] - self.origin[0]) / self.dx
-        v = (self.coords[:, 1] - self.origin[1]) / self.dx
-        ix = np.clip(np.floor(u).astype(np.int64), 0, self.nx - 2)
-        iy = np.clip(np.floor(v).astype(np.int64), 0, self.ny - 2)
-        fx = np.clip(u - ix, 0.0, 1.0)
-        fy = np.clip(v - iy, 0.0, 1.0)
-        self.idx00 = ix * self.ny + iy
-        self.idx10 = (ix + 1) * self.ny + iy
-        self.idx01 = ix * self.ny + (iy + 1)
-        self.idx11 = (ix + 1) * self.ny + (iy + 1)
-        self.w00 = (1.0 - fx) * (1.0 - fy)
-        self.w10 = fx * (1.0 - fy)
-        self.w01 = (1.0 - fx) * fy
-        self.w11 = fx * fy
+            dims = np.ceil(span / self.dx).astype(int) + 4
+        self.shape = tuple(int(((d + 7) // 8) * 8) for d in dims)
 
         from scipy.fft import fftfreq, rfftfreq
-        kx = fftfreq(self.nx, d=self.dx)
-        ky = rfftfreq(self.ny, d=self.dx)
-        self.k2 = kx[:, None] ** 2 + ky[None, :] ** 2
+        u = (self.coords - self.origin[None, :]) / self.dx
+        ix = [np.clip(np.floor(u[:, d]).astype(np.int64), 0, self.shape[d] - 2) for d in range(self.ndim)]
+        fx = [np.clip(u[:, d] - ix[d], 0.0, 1.0) for d in range(self.ndim)]
+        self._corner_idx = []
+        self._corner_w = []
+        if self.ndim == 2:
+            ny = self.shape[1]
+            for ox in (0, 1):
+                wx = fx[0] if ox else (1.0 - fx[0])
+                for oy in (0, 1):
+                    wy = fx[1] if oy else (1.0 - fx[1])
+                    self._corner_idx.append((ix[0] + ox) * ny + (ix[1] + oy))
+                    self._corner_w.append(wx * wy)
+            kx = fftfreq(self.shape[0], d=self.dx)
+            ky = rfftfreq(self.shape[1], d=self.dx)
+            self.k2 = kx[:, None] ** 2 + ky[None, :] ** 2
+        else:
+            ny, nz = self.shape[1], self.shape[2]
+            for ox in (0, 1):
+                wx = fx[0] if ox else (1.0 - fx[0])
+                for oy in (0, 1):
+                    wy = fx[1] if oy else (1.0 - fx[1])
+                    for oz in (0, 1):
+                        wz = fx[2] if oz else (1.0 - fx[2])
+                        self._corner_idx.append(((ix[0] + ox) * ny + (ix[1] + oy)) * nz + (ix[2] + oz))
+                        self._corner_w.append(wx * wy * wz)
+            kx = fftfreq(self.shape[0], d=self.dx)
+            ky = fftfreq(self.shape[1], d=self.dx)
+            kz = rfftfreq(self.shape[2], d=self.dx)
+            self.k2 = kx[:, None, None] ** 2 + ky[None, :, None] ** 2 + kz[None, None, :] ** 2
 
     def spread_1d(self, f: np.ndarray) -> np.ndarray:
-        g = np.zeros(self.nx * self.ny, dtype=np.float64)
-        np.add.at(g, self.idx00, f * self.w00)
-        np.add.at(g, self.idx10, f * self.w10)
-        np.add.at(g, self.idx01, f * self.w01)
-        np.add.at(g, self.idx11, f * self.w11)
-        return g.reshape(self.nx, self.ny)
+        g = np.zeros(int(np.prod(self.shape)), dtype=np.float64)
+        for idx, w in zip(self._corner_idx, self._corner_w):
+            np.add.at(g, idx, f * w)
+        return g.reshape(self.shape)

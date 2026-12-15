@@ -1,13 +1,11 @@
 cff-version: 1.2.0
-message: "If you use this software in your research, please cite it as below."
-title: "SOLSTICE: Unified Spatial Operator Framework for Domains, SVGs, and Causal Signaling"
+message: "If you use SOLSTICE in your research, please cite it as below."
+title: "SOLSTICE: Unified Parameter-Free Spatial Operator Learning for Tissue Domains, Spatially Variable Genes, and Causal Cell-Cell Signaling"
 type: software
-version: "0.2.0"
-date-released: "2026-12-15"
-license: MIT
-repository-code: "https://github.com/openevidence/solstice"
-url: "https://github.com/openevidence/solstice"
 authors:
   - family-names: Tarashansky
     given-names: Alexander
     affiliation: OpenEvidence
+license: MIT
+version: 0.3.0
+date-released: "2026-12-15"
