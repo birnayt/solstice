@@ -1,5 +1,7 @@
 # SOLSTICE
 
+[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/solstice/blob/main/paper/SOLSTICE.pdf)
+
 **Spatial Operator Learning for Signaling, Tissue Interfaces & Cellular Ecosystems**
 
 `SOLSTICE` (`v0.2.0`) is a unified spatial transcriptomics framework built on a Discrete Exterior Calculus (DEC) spatial operator complex. It jointly solves:
