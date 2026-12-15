@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "solstice-spatial"
+version = "0.2.0"
+description = "Unified parameter-free spatial operator framework for tissue domains, calibrated spatially variable genes, and physics-informed causal cell-cell communication"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Alexander Tarashansky", email = "alec@openevidence.com" }]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.11",
+    "scikit-learn>=1.3",
+    "pandas>=2.0",
+]
+
+[project.optional-dependencies]
+anndata = ["anndata>=0.10", "scanpy>=1.10"]
+cuda = ["torch>=2.1"]
+dev = ["pytest>=7.4", "matplotlib>=3.8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[project.urls]
+Homepage = "https://github.com/openevidence/solstice"
+Repository = "https://github.com/openevidence/solstice"
+Issues = "https://github.com/openevidence/solstice/issues"

@@ -1,0 +1,213 @@
+"""Comprehensive unit, multi-physics invariant, and adversarial null-calibration tests for SOLSTICE."""
+from __future__ import annotations
+import numpy as np
+import scipy.sparse as sp
+import pytest
+from sklearn.metrics import adjusted_rand_score, roc_auc_score
+
+from solstice import SOLSTICE, SpatialComplex
+from solstice.domains import DomainModel
+from solstice.geometry import _void_pruned_knn_block
+
+try:
+    import torch
+    _HAS_CUDA = torch.cuda.is_available()
+except Exception:
+    torch = None
+    _HAS_CUDA = False
+
+
+def _jittered_grid(nx, ny, spacing, rng, jitter=0.25):
+    xs = (np.arange(nx) + 0.5) * spacing
+    ys = (np.arange(ny) + 0.5) * spacing
+    gx, gy = np.meshgrid(xs, ys)
+    coords = np.column_stack([gx.ravel(), gy.ravel()])
+    coords += rng.uniform(-jitter * spacing, jitter * spacing, size=coords.shape)
+    return coords.astype(np.float32)
+
+
+def test_salt_and_pepper_domains_and_scale_rotation_invariance():
+    rng = np.random.default_rng(42)
+    coords = _jittered_grid(50, 48, 10.0, rng)
+    N, G = len(coords), 90
+    layers = np.clip((coords[:, 1] // 80.0).astype(int), 0, 5)
+    mix = np.array([
+        [0.05, 0.05, 0.25, 0.45, 0.20],
+        [0.55, 0.10, 0.15, 0.10, 0.10],
+        [0.12, 0.58, 0.14, 0.08, 0.08],
+        [0.42, 0.35, 0.08, 0.08, 0.07],
+        [0.08, 0.20, 0.48, 0.14, 0.10],
+        [0.15, 0.10, 0.10, 0.25, 0.40],
+    ])
+    ct = np.array([rng.choice(5, p=mix[l]) for l in layers])
+    W_ct = rng.normal(0.0, 0.15, size=(5, G))
+    for c in range(5):
+        W_ct[c, c * 15:(c + 1) * 15] += 2.4
+    W_lay = np.zeros((6, G))
+    for l in range(6):
+        W_lay[l, 75 + l * 2:75 + (l + 1) * 2] = 0.7
+    X = np.maximum(0.0, W_ct[ct] + W_lay[layers] + rng.normal(0, 0.7, size=(N, G))).astype(np.float32)
+
+    model = SOLSTICE(device="cpu", seed=0)
+    res = model.fit(X, coords, n_domains=6)
+    ari = adjusted_rand_score(layers, res.domains)
+    assert ari >= 0.75, f"Expected salt-and-pepper ARI >= 0.75, got {ari:.4f}"
+
+    th = np.deg2rad(37.0)
+    Rmat = np.array([[np.cos(th), -np.sin(th)], [np.sin(th), np.cos(th)]], dtype=np.float32)
+    res_rot = model.transform(X, (coords @ Rmat.T) * 1000.0)
+    assert adjusted_rand_score(res.domains, res_rot.domains) >= 0.98
+
+
+def test_auto_domain_count_selection_silhouette():
+    for N, K_true in [(6000, 2), (6000, 4), (20000, 4), (6000, 6)]:
+        rng = np.random.default_rng(1)
+        side = np.sqrt(N) * 10.0
+        coords = rng.uniform(0.0, side, size=(N, 2)).astype(np.float32)
+        if K_true == 2:
+            dom = (coords[:, 0] > 0.5 * side).astype(int)
+        elif K_true == 4:
+            dom = ((coords[:, 0] > 0.5 * side).astype(int) * 2 + (coords[:, 1] > 0.5 * side).astype(int))
+        else:
+            dom = np.clip((coords[:, 0] // (side / 3.0)).astype(int), 0, 2) * 2 + (coords[:, 1] > 0.5 * side).astype(int)
+        G = max(32, K_true * 6)
+        X = rng.normal(0.0, 0.8, size=(N, G)).astype(np.float32)
+        for d in range(K_true):
+            X[dom == d, d * (G // K_true):(d + 1) * (G // K_true)] += 2.0
+        res = SOLSTICE(device="cpu", seed=0).fit(X, coords, n_domains=None)
+        assert res.n_domains == K_true, f"N={N}, K_true={K_true}: got K={res.n_domains}"
+        assert adjusted_rand_score(dom, res.domains) >= 0.95
+
+
+def test_sparse_dense_spatial_weight_exact_parity():
+    rng = np.random.default_rng(13)
+    x = rng.beta(0.7, 1.3, size=600) * 500.0
+    y = rng.uniform(0.0, 500.0, size=600)
+    coords = np.column_stack([x, y])
+    X_d = np.maximum(0.0, rng.normal(0.5, 1.2, size=(600, 40)))
+    X_d[X_d < 0.8] = 0.0
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    dm = DomainModel(seed=0)
+    _, kd, wd = dm._compute_spatial_gene_weights(dec, X_d)
+    _, ks, ws = dm._compute_spatial_gene_weights(dec, sp.csr_matrix(X_d))
+    assert np.array_equal(kd, ks)
+    assert float(np.max(np.abs(wd - ws))) < 1e-10
+
+
+def test_neumann_lumen_no_tunneling():
+    rng = np.random.default_rng(7)
+    raw = _jittered_grid(44, 26, 10.0, rng, jitter=0.2)
+    in_lumen = (raw[:, 0] > 105.0) & (raw[:, 1] > 110.0) & (raw[:, 1] < 138.0)
+    coords = raw[~in_lumen]
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    upper = (coords[:, 0] > 130.0) & (coords[:, 1] >= 138.0)
+    lower = (coords[:, 0] > 130.0) & (coords[:, 1] <= 110.0)
+    sender = (coords[:, 0] >= 250.0) & (coords[:, 0] <= 380.0) & upper
+    u = dec.solve_resolvent(sender.astype(np.float64), lam=5.0 * dec.h0)
+    spill = float(np.mean(u[lower]) / max(np.mean(u[upper]), 1e-8))
+    assert spill < 0.01
+
+
+def test_svg_sparse_poisson_null_calibration_and_focal_periodic_power():
+    rng = np.random.default_rng(11)
+    coords = _jittered_grid(60, 60, 10.0, rng, jitter=0.22)
+    N = len(coords)
+    # 3 focal + 3 periodic + 100 ultra-sparse Poisson(0.02) null genes + 30 dense null genes!
+    X_dense = rng.normal(0.0, 1.0, size=(N, 36))
+    tls = np.argsort(np.hypot(coords[:, 0] - 300.0, coords[:, 1] - 300.0))[:35]
+    X_dense[tls, 0:3] += 3.5
+    for g, ang in enumerate([0.0, np.pi / 4, np.pi / 3], start=3):
+        proj = coords[:, 0] * np.cos(ang) + coords[:, 1] * np.sin(ang)
+        X_dense[:, g] += 0.7 * np.sin(2.0 * np.pi * proj / 50.0)
+    X_dense = np.maximum(0.0, X_dense + 2.0)
+    X_pois = rng.poisson(0.02, size=(N, 100)).astype(np.float64)
+    X = np.hstack([X_dense, X_pois]).astype(np.float32)
+
+    svg = SOLSTICE(device="cpu", seed=0).find_svgs(X, coords=coords)
+    assert np.mean(svg.qvals[:3] < 0.05) == 1.0, "Focal hotspot SVGs missed"
+    assert np.mean(svg.qvals[3:6] < 0.05) == 1.0, "Periodic striated SVGs missed"
+    assert float(np.mean(svg.qvals[6:] < 0.05)) <= 0.03, f"Sparse/dense SVG null inflated: {np.sum(svg.qvals[6:] < 0.05)}/{len(svg.qvals)-6}"
+
+
+def test_ccc_shuffled_skewed_null_and_constant_positive_receptor():
+    rng = np.random.default_rng(19)
+    coords = _jittered_grid(45, 45, 10.0, rng, jitter=0.24)
+    N, G = len(coords), 60
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+
+    # 1. Shuffled skewed zero-inflated counts with strong within-cell co-expression -> MUST yield 0 FDR!
+    z_latent = rng.exponential(1.0, size=N)
+    X_shuf = np.zeros((N, G), dtype=np.float64)
+    for g in range(G):
+        rate = np.exp(0.6 * (z_latent if g < 30 else rng.exponential(1.0, size=N)) - 1.5)
+        X_shuf[:, g] = np.log1p(rng.poisson(rate))
+    m_sh = SOLSTICE(device="cpu", seed=0)
+    m_sh.fit(X_shuf, coords, n_domains=4)
+    shuf_pairs = [(2 * k, 2 * k + 1, None) for k in range(20)]
+    c_sh = m_sh.find_signaling(X_shuf, shuf_pairs, prior_free=True).table
+    assert float(np.mean(c_sh["q_val"] < 0.05)) <= 0.05, f"Shuffled skewed CCC FDR inflated: {c_sh['q_val'].tolist()}"
+    assert float(np.median(c_sh["p_val"])) >= 0.25, f"Shuffled skewed CCC median p too small: {np.median(c_sh['p_val']):.3f}"
+
+    # 2. Strictly constant positive receptor R == 2.5 everywhere (zero variance!) + true paracrine PDE!
+    L_true = np.maximum(0.0, 2.5 * np.sin(2 * np.pi * coords[:, 0] / 180.0) * np.cos(2 * np.pi * coords[:, 1] / 180.0) + rng.normal(0, 0.2, N))
+    u_true = dec.solve_resolvent(L_true, lam=3.0 * dec.h0, leave_self_out=True)
+    X_c = rng.normal(1.0, 0.4, size=(N, 30))
+    X_c[:, 0] = L_true
+    X_c[:, 1] = 2.5  # Strictly constant positive receptor!
+    X_c[:, 2] = 1.8 * (u_true / np.std(u_true)) + rng.normal(0, 0.35, N)
+    m_c = SOLSTICE(device="cpu", seed=0)
+    m_c.fit(X_c, coords, n_domains=2)
+    c_const = m_c.find_signaling(X_c, [{"L": 0, "R": 1, "targets": [2]}]).table
+    assert float(c_const.loc[0, "p_val"]) < 1e-4, f"Missed strictly constant positive R: {c_const.loc[0]}"
+
+    # 3. Empty lr_pairs returns empty table cleanly
+    c_empty = m_c.find_signaling(X_c, []).table
+    assert len(c_empty) == 0
+
+
+@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA not available")
+def test_cpu_cuda_parity_and_gpu_row_order_invariance():
+    rng = np.random.default_rng(123)
+    coords = _jittered_grid(40, 40, 10.0, rng)
+    N = len(coords)
+    f = rng.normal(0.0, 1.0, size=(N, 6))
+    dec_cpu = SpatialComplex(coords, device="cpu", seed=0)
+    dec_gpu = SpatialComplex(coords, device="cuda", seed=0)
+    u_cpu = dec_cpu.solve_resolvent(f, lam=3.0 * dec_cpu.h0)
+    u_gpu = dec_gpu.solve_resolvent(f, lam=3.0 * dec_gpu.h0)
+    assert float(np.max(np.abs(u_cpu - u_gpu))) < 5e-3
+
+    # Verify large-N GPU tiled builder is strictly row-order invariant AND matches CPU edge count!
+    perm = rng.permutation(N)
+    e_g1, _, s0_g1, s1_g1, _, _ = _void_pruned_knn_block(coords.astype(np.float64), dec_cpu.h0, 1.8 * dec_cpu.h0, device="cuda")
+    e_g2, _, _, _, _, _ = _void_pruned_knn_block(coords[perm].astype(np.float64), dec_cpu.h0, 1.8 * dec_cpu.h0, device="cuda")
+    e_c1, _, s0_c1, s1_c1, _, _ = _void_pruned_knn_block(coords.astype(np.float64), dec_cpu.h0, 1.8 * dec_cpu.h0, device="cpu")
+    assert len(e_g1) == len(e_g2), f"GPU tiled edges depend on row order: {len(e_g1)} vs {len(e_g2)}"
+    assert abs(len(e_g1) - len(e_c1)) <= 2, f"GPU vs CPU tiled edge mismatch: {len(e_g1)} vs {len(e_c1)}"
+    assert abs(float(np.sum(s0_g1)) - float(np.sum(s0_c1))) / float(np.sum(s0_c1)) < 0.02
+
+
+def test_anndata_roundtrip_and_validation():
+    ad = pytest.importorskip("anndata")
+    rng = np.random.default_rng(5)
+    coords = _jittered_grid(25, 25, 10.0, rng)
+    N, G = len(coords), 40
+    X = np.maximum(0.0, rng.normal(1.5, 0.6, size=(N, G))).astype(np.float32)
+    X[coords[:, 1] > 125.0, :15] += 2.5
+    adata = ad.AnnData(X=sp.csr_matrix(X))
+    adata.obsm["spatial"] = coords
+    adata.var_names = [f"G{i}" for i in range(G)]
+
+    m = SOLSTICE(device="cpu", seed=0)
+    m.fit_anndata(adata, n_domains=2, run_svgs=True, lr_pairs=[("G0", "G1", ["G2"])])
+    assert "solstice_domain" in adata.obs
+    assert "X_solstice" in adata.obsm
+    assert "solstice_svg_qval" in adata.var
+    assert "solstice_ccc" in adata.uns
+
+    res2 = m.transform_anndata(adata.copy())
+    assert len(res2.domains) == N
+
+    # Validation guard: G=1 raises clean ValueError
+    with pytest.raises(ValueError):
+        SOLSTICE(device="cpu").fit(X[:, :1], coords)
