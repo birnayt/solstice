@@ -13,13 +13,13 @@
 ## Visual Overview
 
 ### 1. Multi-Scale Spatial Domains, Non-Convex Geometry & 167,780-Cell Single-Cell Cancer TME
-![SOLSTICE Domains, Non-Convex Geometry, and Xenium Breast Cancer TME](https://raw.githubusercontent.com/openevidence/solstice/main/figures/fig1_domains_and_tme.png)
+![SOLSTICE Domains, Non-Convex Geometry, and Xenium Breast Cancer TME](figures/fig1_domains_and_tme.png)
 
 ### 2. Confounder-Controlled Causal Signaling, Physical Length-Scale Recovery & Calibrated SVGs
-![SOLSTICE Causal CCC, Length-Scale Recovery, and Calibrated SVGs](https://raw.githubusercontent.com/openevidence/solstice/main/figures/fig2_causal_ccc_and_svgs.png)
+![SOLSTICE Causal CCC, Length-Scale Recovery, and Calibrated SVGs](figures/fig2_causal_ccc_and_svgs.png)
 
 ### 3. Linear Multi-Million-Cell Scaling (100k CPU to 10M GPU) & Blind Generalization
-![SOLSTICE Multi-Million-Cell Scaling and Blind Generalization](https://raw.githubusercontent.com/openevidence/solstice/main/figures/fig3_scaling_and_invariance.png)
+![SOLSTICE Multi-Million-Cell Scaling and Blind Generalization](figures/fig3_scaling_and_invariance.png)
 
 ---
 
