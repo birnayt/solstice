@@ -55,7 +55,9 @@ class SOLSTICE:
     ) -> DomainResult:
         if self.domain_model_ is None or not self.domain_model_.fitted:
             raise RuntimeError("Call fit() before transform().")
-        dec_new = SpatialComplex(coords_new, device=self.device, operator=self.operator, seed=self.seed)
+        c_arr = np.asarray(coords_new, dtype=np.float64)
+        min_pts = 5 if (c_arr.ndim == 2 and c_arr.shape[1] >= 3) else 4
+        dec_new = SpatialComplex(c_arr, device=self.device, operator=self.operator, seed=self.seed) if len(c_arr) >= min_pts else None
         return self.domain_model_.transform(dec_new, X_new)
 
     def find_svgs(
@@ -63,7 +65,7 @@ class SOLSTICE:
         X: np.ndarray | sp.spmatrix,
         coords: np.ndarray | None = None,
         gene_names: list[str] | np.ndarray | None = None,
-        n_probes: int = 48,
+        n_probes: int = 96,
     ) -> SVGResult:
         if coords is not None:
             dec = SpatialComplex(coords, device=self.device, operator=self.operator, seed=self.seed)

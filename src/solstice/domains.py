@@ -1,24 +1,24 @@
 """
 Unified Multi-Scale Spatial Domains, Micro-Niches, and Zero-Drift Out-of-Sample transform() (Native 2D & 3D).
 
-v0.4.0 Continuous Canonical Architecture (Zero Tuning Knobs, Zero Regime Switches):
-  1. Exact Analytic 1-Hop Null Moments + Smooth C^1 Wiener Empirical-Bayes Gene Shrinkage:
+v0.5.0 Continuous Canonical Architecture (Zero Tuning Knobs, Zero Regime Switches):
+  1. Exact Analytic 1-Hop Null Moments + Smooth C^1 Wiener Amplitude Empirical-Bayes Gene Shrinkage:
      mu0 = -1/(N-1), sd0 = sqrt(||G0||_F^2 + tr(G0^2))/N (zero Monte Carlo variance),
-     w_EB(z) = z_+^2 / (z_+^2 + 4.0) over all non-constant genes (exact sparse == dense parity,
-     zero gene-count fallback cliff).
-  2. Out-of-Fold Cross-Fitted Spatial CV Scale Selection over a single consistent geometric ladder.
-  3. Continuous Unified Spherical Lift [U_AT, w_self * Z_sph] with Smooth Kurtosis-Regularized
-     Gaussian Mixture Partitioning (one single continuous estimator smoothly spanning Mahalanobis
-     tied covariance on near-Gaussian tissues to isotropic spherical covariance on heavy-tailed
-     ultra-sparse bead platforms; zero hard estimator switch).
-  4. Sample-Size-Invariant Silhouette Auto-K (n_domains=None) and Exact Zero-Drift transform().
+     w_EB(z) = sqrt(z_+^2 / (z_+^2 + 4.0)) over all non-constant genes so squared Gram weights
+     equal exact Wiener variance shrinkage (exact sparse == dense parity, zero gene-count cliff).
+  2. Out-of-Fold Cross-Fitted Spatial CV Scale Selection: R^2_cv <= 0 naturally identifies pure
+     spatial nulls (K = 1, zero hallucinated domains on shuffled coordinates).
+  3. Continuous Unified Spherical Lift [U_AT, w_self * Z_sph] with Smooth C^1 Kurtosis-Regularized
+     Tied Gaussian Mixture Partitioning (one single continuous estimator smoothly spanning
+     Mahalanobis tied covariance to isotropic spherical covariance).
+  4. Sample-Size-Invariant Per-Cell Log-Likelihood Kneedle Auto-K over K = 1..12 (n_domains=None)
+     and Exact Zero-Drift transform() supporting any N_new >= 1.
 """
 from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
 import scipy.sparse as sp
 from sklearn.mixture import GaussianMixture
-from sklearn.metrics import silhouette_score
 from sklearn.utils.extmath import randomized_svd
 from .canonical import fit_kme_rff_lift, transform_kme_rff
 from .geometry import SpatialComplex
@@ -52,7 +52,7 @@ class DomainModel:
         self.fitted = False
 
     def _compute_spatial_gene_weights(self, dec: SpatialComplex, X: np.ndarray | sp.spmatrix):
-        """Exact analytic 1-hop null + smooth C^1 Wiener EB shrinkage over all non-constant genes."""
+        """Exact analytic 1-hop null + smooth C^1 Wiener amplitude shrinkage sqrt(z_+^2/(z_+^2+4))."""
         N, G = X.shape
         if G < 2:
             raise ValueError(f"SOLSTICE requires at least 2 genes, got G={G}.")
@@ -129,9 +129,9 @@ class DomainModel:
         r2_null = np.sum(G0Zp * G2Zp, axis=0) / np.maximum(np.sum(G0Zp ** 2, axis=0), 1e-12)
         mu2, sd2 = float(np.mean(r2_null)), max(float(np.std(r2_null)), 1e-6)
 
-        # Smooth C^1 Wiener Empirical-Bayes shrinkage over ALL non-constant genes (zero gene-count cliff!)
+        # Smooth C^1 Wiener amplitude shrinkage sqrt(z_+^2 / (z_+^2 + 4)) so squared SVD weights equal exact Wiener shrinkage
         z_snr = np.maximum(0.0, np.maximum((rho0 - mu0) / sd0, (rho2 - mu2) / sd2))
-        w_eb = np.where(var_g > 1e-8, (z_snr ** 2) / (z_snr ** 2 + 4.0), 0.0)
+        w_eb = np.where(var_g > 1e-8, np.sqrt((z_snr ** 2) / (z_snr ** 2 + 4.0)), 0.0)
         keep_sp = (var_g > 1e-8)
         if int(np.sum(keep_sp)) < 2:
             raise ValueError("Expression matrix X has fewer than 2 non-constant genes.")
@@ -177,8 +177,9 @@ class DomainModel:
                 s_s = s_b[:k_p].astype(np.float64)
                 Vt_s = Vt_b[:k_p, :].astype(np.float64)
         else:
-            Xk = np.asarray(X, dtype=np.float32)[:, keep_sp]
-            if dec.device == "cuda" and _HAS_TORCH and _torch.cuda.is_available() and N >= 100_000:
+            use_gpu_svd = (dec.device == "cuda" and _HAS_TORCH and _torch.cuda.is_available() and N >= 100_000)
+            Xk = np.asarray(X, dtype=np.float32 if use_gpu_svd else np.float64)[:, keep_sp]
+            if use_gpu_svd:
                 Xt = _torch.from_numpy(np.ascontiguousarray(Xk)).cuda()
                 Xt.sub_(_torch.from_numpy(mu_k.astype(np.float32)).cuda())
                 Xt.mul_(_torch.from_numpy(w_k.astype(np.float32)).cuda())
@@ -205,14 +206,20 @@ class DomainModel:
 
         cum = np.cumsum(s_s ** 2) / (np.sum(s_s ** 2) + 1e-12)
         r_use = int(np.clip(np.searchsorted(cum, 0.90) + 1, min(6, k_p), min(24, k_p)))
-        Z_lin = U_s[:, :r_use] * s_s[:r_use][None, :]
+        V_r = Vt_s[:r_use].T
+        if sp.issparse(X):
+            WV = w_k[:, None] * V_r
+            Z_lin = np.asarray(Xk @ WV) - (mu_k @ WV)[None, :]
+        elif dec.device == "cuda" and _HAS_TORCH and _torch.cuda.is_available() and N >= 100_000:
+            Z_lin = U_s[:, :r_use] * s_s[:r_use][None, :]
+        else:
+            Z_lin = ((Xk.astype(np.float64) - mu_k[None, :]) * w_k[None, :]) @ V_r
         z_rms = float(np.sqrt(np.mean(np.sum(Z_lin ** 2, axis=1)))) + 1e-12
         Z_lin /= z_rms
-        V_r = Vt_s[:r_use].T
         return Z_lin, V_r, z_rms, r_use
 
-    def _select_cv_scale(self, dec: SpatialComplex, M_lift: np.ndarray) -> float:
-        """Out-of-fold cross-fitted spatial CV scale selection on a single consistent geometric ladder."""
+    def _select_cv_scale(self, dec: SpatialComplex, M_lift: np.ndarray):
+        """Out-of-fold cross-fitted spatial CV scale selection returning (best_lam_ratio, best_r2_cv)."""
         N = dec.N
         rng = np.random.default_rng(self.seed + 202)
         fold_A = (rng.random(N) < 0.5)
@@ -232,7 +239,7 @@ class DomainModel:
             if r2 > best_r2:
                 best_r2 = r2
                 best_lam = mult
-        return float(best_lam)
+        return float(best_lam), float(best_r2)
 
     def _spherical_charbonnier_at(self, dec: SpatialComplex, M_lift: np.ndarray, lam_star: float):
         U_h1 = dec.solve_resolvent(M_lift, lam=lam_star)
@@ -267,7 +274,7 @@ class DomainModel:
         phi_n = phi_c / phi_rms
 
         M_lift = np.hstack([Z_lin, kme_w * phi_n])
-        lam_ratio = self._select_cv_scale(dec, M_lift)
+        lam_ratio, best_r2_cv = self._select_cv_scale(dec, M_lift)
         lam_star = lam_ratio * dec.h0
         U_at, U_h1, v_edge = self._spherical_charbonnier_at(dec, M_lift, lam_star)
 
@@ -288,9 +295,9 @@ class DomainModel:
         if F_uni.shape[1] > 24:
             Fc = F_uni - F_uni.mean(axis=0, keepdims=True)
             uf, sf, vtf = randomized_svd(Fc, n_components=24, n_iter=3, random_state=self.seed)
-            F_clust = uf * sf[None, :]
             self._f_proj = vtf.T
             self._f_mean = F_uni.mean(axis=0)
+            F_clust = (F_uni - self._f_mean[None, :]) @ self._f_proj
         else:
             F_clust = F_uni
             self._f_proj = None
@@ -304,29 +311,41 @@ class DomainModel:
         if n_domains is not None:
             gmm = GaussianMixture(n_components=n_domains, covariance_type="tied", reg_covar=reg_cov, n_init=8, random_state=self.seed)
             gmm.fit(F_sub)
-            k_best = n_domains
+            k_best = int(n_domains)
+        elif best_r2_cv <= 0.0:
+            # Exact out-of-fold spatial null: space predicts expression no better than constant K = 1 mean!
+            gmm = GaussianMixture(n_components=1, covariance_type="tied", reg_covar=reg_cov, n_init=1, random_state=self.seed)
+            gmm.fit(F_sub)
+            k_best = 1
         else:
-            rng_sil = np.random.default_rng(self.seed)
-            sil_idx = rng_sil.choice(len(F_sub), min(len(F_sub), 3000), replace=False) if len(F_sub) > 3000 else np.arange(len(F_sub))
-            F_sil = F_sub[sil_idx]
-            best_sil = -2.0
-            gmm = None
-            k_best = 2
-            max_k = min(12, max(2, len(F_sil) // 20))
-            for K_c in range(2, max_k + 1):
-                cand = GaussianMixture(n_components=K_c, covariance_type="tied", reg_covar=reg_cov, n_init=5, random_state=self.seed)
-                cand.fit(F_sub)
-                lab_s = cand.predict(F_sil)
-                sil = float(silhouette_score(F_sil, lab_s, metric="euclidean")) if len(np.unique(lab_s)) >= 2 else -1.0
-                if sil > best_sil:
-                    best_sil = sil
-                    gmm = cand
-                    k_best = K_c
+            # Sample-size-invariant per-cell log-likelihood Kneedle maximum curvature over K = 1..max_k!
+            k_sub_idx = np.random.default_rng(self.seed).choice(len(F_sub), min(len(F_sub), 5000), replace=False) if len(F_sub) > 5000 else np.arange(len(F_sub))
+            F_k = F_sub[k_sub_idx]
+            max_k = min(12, max(2, len(F_k) // 20))
+            ks = list(range(1, max_k + 1))
+            models, lls = [], []
+            for K_c in ks:
+                cand = GaussianMixture(n_components=K_c, covariance_type="tied", reg_covar=reg_cov, n_init=3, random_state=self.seed)
+                cand.fit(F_k)
+                models.append(cand)
+                lls.append(float(cand.score(F_k)))
+            ll_arr = np.maximum.accumulate(np.array(lls, dtype=np.float64))
+            span = float(ll_arr[-1] - ll_arr[0])
+            if span <= 1e-8:
+                k_best = 1
+                gmm = models[0]
+            else:
+                ll_n = (ll_arr - ll_arr[0]) / span
+                x_n = np.linspace(0.0, 1.0, len(ks))
+                best_idx = int(np.argmax(ll_n - x_n))
+                k_best = ks[best_idx]
+                gmm = GaussianMixture(n_components=k_best, covariance_type="tied", reg_covar=reg_cov, n_init=8, random_state=self.seed)
+                gmm.fit(F_sub)
 
         lam_post_ratio = float((1.0 - gamma_tail) * max(0.1, 1.0 - lag1_pos))
         prob = gmm.predict_proba(F_clust)
         w_bv = dec.star1 * np.maximum(v_edge ** 2, 1e-2)
-        prob_sm = dec.solve_resolvent(prob, lam=lam_post_ratio * dec.h0, w_override=w_bv) if lam_post_ratio > 1e-3 else prob
+        prob_sm = dec.solve_resolvent(prob, lam=lam_post_ratio * dec.h0, w_override=w_bv) if (k_best > 1 and lam_post_ratio > 1e-3) else prob
         domains = np.argmax(prob_sm, axis=1).astype(np.int64)
 
         self.mu = mu
@@ -340,6 +359,7 @@ class DomainModel:
         self.lam_post_ratio = lam_post_ratio
         self.kurt_Z = kurt_Z
         self.gamma_tail = gamma_tail
+        self.r2_cv = best_r2_cv
         self.rff = rff
         self.phi_mean = phi_mean
         self.phi_rms = phi_rms
@@ -360,25 +380,51 @@ class DomainModel:
             lam_ratio=lam_ratio,
         )
 
-    def transform(self, dec_new: SpatialComplex, X_new: np.ndarray | sp.spmatrix) -> DomainResult:
-        """Exact zero-drift out-of-sample projection onto an unseen 2D or 3D tissue slide."""
-        if not self.fitted:
-            raise RuntimeError("DomainModel must be fitted before calling transform().")
-        if X_new.shape[1] != len(self.mu):
-            raise ValueError(f"X_new has {X_new.shape[1]} genes, expected {len(self.mu)} from fit().")
-
+    def _project_expression_only(self, X_new: np.ndarray | sp.spmatrix) -> np.ndarray:
         mu_k = self.mu[self.keep_sp]
         w_k = self.w_g[self.keep_sp]
         if sp.issparse(X_new):
             Xk = X_new.tocsc()[:, self.keep_sp].tocsr().astype(np.float64)
             WV = w_k[:, None] * self.V_r
-            Z_lin = (np.asarray(Xk @ WV) - (mu_k @ WV)[None, :]) / self.z_rms
-        else:
-            Xk = np.asarray(X_new, dtype=np.float64)[:, self.keep_sp]
-            Z_lin = (((Xk - mu_k[None, :]) * w_k[None, :]) @ self.V_r) / self.z_rms
+            return (np.asarray(Xk @ WV) - (mu_k @ WV)[None, :]) / self.z_rms
+        Xk = np.asarray(X_new, dtype=np.float64)[:, self.keep_sp]
+        return (((Xk - mu_k[None, :]) * w_k[None, :]) @ self.V_r) / self.z_rms
 
+    def transform(self, dec_new: SpatialComplex | None, X_new: np.ndarray | sp.spmatrix) -> DomainResult:
+        """Exact zero-drift out-of-sample projection onto an unseen 2D or 3D tissue slide (any N_new >= 1)."""
+        if not self.fitted:
+            raise RuntimeError("DomainModel must be fitted before calling transform().")
+        if X_new.shape[1] != len(self.mu):
+            raise ValueError(f"X_new has {X_new.shape[1]} genes, expected {len(self.mu)} from fit().")
+
+        N_new = X_new.shape[0]
+        Z_lin = self._project_expression_only(X_new)
         phi_new = (transform_kme_rff(Z_lin, self.rff) - self.phi_mean[None, :]) / self.phi_rms
         M_lift = np.hstack([Z_lin, self.kme_w * phi_new])
+
+        if dec_new is None:
+            # Graceful single-cell / tiny-query (N_new < 4) projection without triangulation
+            U_h1 = M_lift.copy()
+            U_at = U_h1 / np.maximum(np.linalg.norm(U_h1, axis=1, keepdims=True), 1e-8)
+            v_edge = np.ones(0, dtype=np.float64)
+            niche_score = np.zeros(N_new, dtype=np.float64)
+            Z_sph = Z_lin / np.maximum(np.linalg.norm(Z_lin, axis=1, keepdims=True), 1e-8)
+            F_uni = np.hstack([U_at, self.w_self * Z_sph])
+            F_uni /= np.maximum(np.linalg.norm(F_uni, axis=1, keepdims=True), 1e-8)
+            F_clust = (F_uni - self._f_mean[None, :]) @ self._f_proj if self._f_proj is not None else F_uni
+            domains = self.gmm.predict(F_clust).astype(np.int64)
+            return DomainResult(
+                domains=domains,
+                embedding_bv=U_at,
+                embedding_h1=U_h1,
+                edge_integrity=v_edge,
+                niche_score=niche_score,
+                n_domains=self.n_domains,
+                n_spatial_genes=int(np.sum(self.keep_sp)),
+                lag1_coherence=0.0,
+                lam_ratio=self.lam_ratio,
+            )
+
         lam_star = self.lam_ratio * dec_new.h0
         U_at, U_h1, v_edge = self._spherical_charbonnier_at(dec_new, M_lift, lam_star)
 
@@ -392,7 +438,7 @@ class DomainModel:
         F_clust = (F_uni - self._f_mean[None, :]) @ self._f_proj if self._f_proj is not None else F_uni
         prob = self.gmm.predict_proba(F_clust)
         w_bv = dec_new.star1 * np.maximum(v_edge ** 2, 1e-2)
-        prob_sm = dec_new.solve_resolvent(prob, lam=self.lam_post_ratio * dec_new.h0, w_override=w_bv) if self.lam_post_ratio > 1e-3 else prob
+        prob_sm = dec_new.solve_resolvent(prob, lam=self.lam_post_ratio * dec_new.h0, w_override=w_bv) if (self.n_domains > 1 and self.lam_post_ratio > 1e-3) else prob
         domains = np.argmax(prob_sm, axis=1).astype(np.int64)
 
         g0Z = dec_new.G0 @ Z_lin

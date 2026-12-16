@@ -36,7 +36,7 @@ def find_svgs(
     gene_names: list[str] | np.ndarray | None = None,
     state_basis: np.ndarray | None = None,
     edge_integrity: np.ndarray | None = None,
-    n_probes: int = 48,
+    n_probes: int = 96,
     batch_genes: int = 256,
     seed: int = 0,
 ) -> SVGResult:
@@ -97,9 +97,9 @@ def find_svgs(
         else:
             L_top = 0.5 * dir_e
         gkf_curve = np.array([gkf_exact_metric_pvalue(u, L_top, dec.area, dec.perim, ndim=ndim) for u in u_grid])
-        u_gkf_med = float(u_grid[np.argmin(np.abs(gkf_curve - 0.5))])
+        u_gkf_90 = float(u_grid[np.argmin(np.abs(gkf_curve - 0.10))])
         val_max = np.max(np.abs(Z_val), axis=0)
-        scale_cal = float(np.median(val_max)) / max(u_gkf_med, 1e-8)
+        scale_cal = float(np.percentile(val_max, 90)) / max(u_gkf_90, 1e-8)
 
         band_meta.append({
             "tr1": tr1,

@@ -150,7 +150,7 @@ def test_ccc_shuffled_skewed_null_and_constant_positive_receptor():
 
     # 2. Strictly constant positive receptor R == 2.5 everywhere (zero variance!) + true paracrine PDE!
     L_true = np.maximum(0.0, 2.5 * np.sin(2 * np.pi * coords[:, 0] / 180.0) * np.cos(2 * np.pi * coords[:, 1] / 180.0) + rng.normal(0, 0.2, N))
-    u_true = dec.solve_resolvent(L_true, lam=3.0 * dec.h0, leave_self_out=True)
+    u_true = dec.solve_resolvent(L_true, lam=3.0 * dec.h0, leave_self_out=False)
     X_c = rng.normal(1.0, 0.4, size=(N, 30))
     X_c[:, 0] = L_true
     X_c[:, 1] = 2.5  # Strictly constant positive receptor!
@@ -339,3 +339,48 @@ def test_smooth_continuity_persisted_norm_and_ccc_flag_forwarding():
     c3_flat = np.column_stack([coords * 10.0, rng.normal(0.0, 1e-7, size=N)])
     dec_flat = SpatialComplex(c3_flat, device="cpu", seed=0)
     assert dec_flat.ndim == 2 and dec_flat.operator_mode == "delaunay_dec_2d"
+
+
+def test_spatial_null_returns_k1_and_tiny_query_transform():
+    """Verify pure spatial coordinate null returns K=1 (zero hallucination) and N_new=1..3 transform() works gracefully."""
+    rng = np.random.default_rng(77)
+    coords = _jittered_grid(35, 35, 10.0, rng)
+    N, G = len(coords), 40
+    X_null = rng.normal(0.0, 1.0, size=(N, G)).astype(np.float32)
+    m_null = SOLSTICE(device="cpu", seed=0)
+    r_null = m_null.fit(X_null, coords, n_domains=None)
+    assert r_null.n_domains == 1 and len(np.unique(r_null.domains)) == 1
+
+    dom = ((coords[:, 0] > 175.0).astype(int) * 2 + (coords[:, 1] > 175.0).astype(int))
+    X_str = rng.normal(0.0, 0.7, size=(N, G)).astype(np.float32)
+    for d in range(4):
+        X_str[dom == d, d * 8:(d + 1) * 8] += 2.5
+    m_str = SOLSTICE(device="cpu", seed=0)
+    r_str = m_str.fit(X_str, coords, n_domains=None)
+    assert r_str.n_domains == 4
+    for n_q in (1, 2, 3):
+        r_q = m_str.transform(X_str[:n_q], coords[:n_q])
+        assert len(r_q.domains) == n_q
+
+
+def test_oof_disjoint_half_split_issue1_null_calibration_and_const_r_noise():
+    """Verify GitHub Issue #1 fix: zero OOF U-statistic variance double-counting on 120-gene skewed lognormal nulls, plus constitutive-R + tiny noise."""
+    rng = np.random.default_rng(314)
+    coords = _jittered_grid(50, 50, 10.0, rng)
+    N, G = len(coords), 120
+    X_ln = np.log1p(np.exp(rng.normal(-0.5, 1.2, size=(N, G)))).astype(np.float64)
+    m = SOLSTICE(device="cpu", seed=0)
+    m.fit(X_ln, coords, n_domains=2)
+    pairs = [(2 * k, 2 * k + 1, None) for k in range(20)]
+    tab = m.find_signaling(X_ln, pairs, prior_free=True, discover_downstream_program=True).table
+    assert int(np.sum(tab["q_val"] < 0.05)) <= 1, f"OOF null inflated: q<0.05={int(np.sum(tab['q_val'] < 0.05))}/20"
+    assert float(np.median(tab["p_val"])) >= 0.25, f"OOF median p deflated: {float(np.median(tab['p_val'])):.3f}"
+
+    X_c = rng.normal(0.0, 0.5, size=(N, 20)).astype(np.float64)
+    is_left = coords[:, 0] < 250.0
+    X_c[is_left, 0] += rng.exponential(2.0, size=int(is_left.sum()))
+    X_c[:, 1] = 2.4 + rng.normal(0.0, 2e-6, size=N)
+    u_true = m.complex_.solve_resolvent(np.maximum(0.0, X_c[:, 0]), lam=3.0 * m.complex_.h0)
+    X_c[:, 2] += 1.5 * X_c[:, 1] * u_true
+    tab_c = m.find_signaling(X_c, [(0, 1, [2])], prior_free=False).table
+    assert float(tab_c.loc[0, "w_het"]) < 0.05 and float(tab_c.loc[0, "p_val"]) < 1e-4
