@@ -99,7 +99,7 @@ def find_svgs(
         gkf_curve = np.array([gkf_exact_metric_pvalue(u, L_top, dec.area, dec.perim, ndim=ndim) for u in u_grid])
         u_gkf_med = float(u_grid[np.argmin(np.abs(gkf_curve - 0.5))])
         val_max = np.max(np.abs(Z_val), axis=0)
-        scale_cal = max(1.0, float(np.median(val_max)) / max(u_gkf_med, 1.0))
+        scale_cal = float(np.median(val_max)) / max(u_gkf_med, 1e-8)
 
         band_meta.append({
             "tr1": tr1,
@@ -170,6 +170,7 @@ def find_svgs(
 
             Q = np.sum(BR ** 2, axis=0)
             pg = np.array([
+                # Satterthwaite variance is 2*tr2_eff -> 2*tr(A^2) + kappa4*sum(A_ii^2)
                 satterthwaite_chi2_pvalue(Q[j], meta["tr1"], meta["tr2"] + 0.5 * kappa4[j] * meta["sum_Aii2"])
                 if valid_col[j] else 1.0
                 for j in range(gb)
@@ -208,15 +209,10 @@ def find_svgs(
 
     cats = np.full(G, "non_svg", dtype=object)
     sig_mask = qvals < 0.05
+    pillar_names = ("domain_gradient", "focal_hotspot", "periodic_striated")
     for g in np.where(sig_mask)[0]:
-        if p_gkf_min[g] < min(p_glob_min[g], p_whit_arr[g]) * 0.1:
-            cats[g] = "focal_hotspot"
-        elif p_whit_arr[g] < p_glob_min[g] * 0.1:
-            cats[g] = "periodic_striated"
-        elif edge_integrity is not None and bnd_frac[g] > 0.35:
-            cats[g] = "boundary_jump"
-        else:
-            cats[g] = "domain_gradient"
+        best_pillar = int(np.argmin([p_glob_min[g], p_gkf_min[g], p_whit_arr[g]]))
+        cats[g] = pillar_names[best_pillar]
 
     table = pd.DataFrame({
         "gene": gene_names,

@@ -1,10 +1,18 @@
 """
-Parameter-free mathematical canonicalization primitives for SOLSTICE (native 2D & 3D).
+Mathematical canonicalization primitives for SOLSTICE (native 2D & 3D, zero tuning knobs).
 """
 from __future__ import annotations
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.stats import chi2, norm
+from sklearn.utils.extmath import randomized_svd
+
+try:
+    import torch as _torch
+    _HAS_TORCH = True
+except Exception:
+    _torch = None
+    _HAS_TORCH = False
 
 
 def marchenko_pastur_median(beta: float) -> float:
@@ -24,21 +32,26 @@ def marchenko_pastur_median(beta: float) -> float:
     return float(np.interp(0.5, cdf, grid))
 
 
-def gavish_donoho_rank(singular_values: np.ndarray, n_rows: int, n_cols: int, min_rank: int = 4, max_rank: int = 32) -> int:
-    """Data-driven Marchenko-Pastur / Gavish-Donoho signal rank above the bulk noise edge."""
-    s = np.asarray(singular_values, dtype=np.float64)
-    if len(s) == 0:
-        return 1
-    beta = min(n_rows, n_cols) / max(n_rows, n_cols, 1)
-    mp_med = marchenko_pastur_median(beta)
-    s_med = float(np.median(s))
-    if s_med <= 1e-12:
-        cum = np.cumsum(s ** 2) / (np.sum(s ** 2) + 1e-12)
-        r = int(np.searchsorted(cum, 0.90)) + 1
-    else:
-        tau = ((1.0 + np.sqrt(beta)) / np.sqrt(max(mp_med, 1e-6))) * s_med
-        r = int(np.sum(s > tau))
-    return int(np.clip(r, min(min_rank, len(s)), min(max_rank, len(s))))
+def exact_mp_subspace(
+    X_mat: np.ndarray, k_max: int = 36, min_rank: int = 8, max_rank: int = 28, seed: int = 0
+):
+    """Marchenko-Pastur bulk-edge signal subspace on column-standardized X (tau_MP = sqrt(N) + sqrt(G))."""
+    N, G = X_mat.shape
+    mu = X_mat.mean(axis=0)
+    sd = np.std(X_mat, axis=0)
+    ok = sd > 1e-8
+    G_ok = int(np.sum(ok))
+    if G_ok < 2:
+        return np.zeros((N, 1), dtype=np.float64), 1
+    Xz = (X_mat[:, ok] - mu[ok][None, :]) / sd[ok][None, :]
+    k = min(k_max, N - 1, G_ok - 1)
+    Uz, sz, _ = randomized_svd(Xz, n_components=k, n_iter=2, random_state=seed)
+    tau_mp = np.sqrt(float(N)) + np.sqrt(float(G_ok))
+    r_exact = int(np.sum(sz > tau_mp))
+    r_use = int(np.clip(r_exact, min(min_rank, k), min(max_rank, k)))
+    Z_st = Uz[:, :r_use] * sz[:r_use][None, :]
+    Z_st /= np.maximum(np.std(Z_st, axis=0, keepdims=True), 1e-8)
+    return Z_st, r_use
 
 
 def sample_local_window(coords: np.ndarray, target_n: int = 36_000, seed: int = 0) -> np.ndarray:
@@ -117,8 +130,8 @@ def transform_kme_rff(Z: np.ndarray, rff: dict) -> np.ndarray:
     return np.hstack([np.cos(proj), np.sin(proj)]) / np.sqrt(M_pairs)
 
 
-def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray):
-    """Generalized Cross-Validation (GCV) ridge regression Y ~ [1, W] B via exact p x p Gram eigendecomposition."""
+def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray, device: str = "cpu"):
+    """Generalized Cross-Validation (GCV) ridge regression Y ~ [1, W] B via p x p Gram eigh."""
     N = W.shape[0]
     Y2 = Y[:, None].astype(np.float64) if Y.ndim == 1 else np.asarray(Y, dtype=np.float64)
     W_arr = np.asarray(W, dtype=np.float64)
@@ -130,7 +143,18 @@ def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray):
     else:
         Wa = np.ones((N, 1), dtype=np.float64)
 
-    G_mat = Wa.T @ Wa
+    use_gpu = (device == "cuda" and N >= 30_000 and _HAS_TORCH and _torch.cuda.is_available())
+    if use_gpu:
+        Wa_t = _torch.from_numpy(np.ascontiguousarray(Wa, dtype=np.float32)).cuda()
+        Y_t = _torch.from_numpy(np.ascontiguousarray(Y2, dtype=np.float32)).cuda()
+        G_mat = (Wa_t.T @ Wa_t).to(_torch.float64).cpu().numpy()
+        WtY = (Wa_t.T @ Y_t).to(_torch.float64).cpu().numpy()
+        y_norm2 = _torch.sum(Y_t * Y_t, dim=0).to(_torch.float64).cpu().numpy()
+    else:
+        G_mat = Wa.T @ Wa
+        WtY = Wa.T @ Y2
+        y_norm2 = np.sum(Y2 ** 2, axis=0)
+
     s2, V = np.linalg.eigh(G_mat)
     s2_max = max(float(s2[-1]), 1e-12)
     pos = s2 > (s2_max * 1e-12)
@@ -138,10 +162,8 @@ def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray):
     V = V[:, pos]
     s = np.sqrt(s2)
 
-    WtY = Wa.T @ Y2
     VtWtY = V.T @ WtY
     UtY = VtWtY / s[:, None]
-    y_norm2 = np.sum(Y2 ** 2, axis=0)
     UtY2 = UtY ** 2
     perp_norm2 = np.maximum(0.0, y_norm2 - np.sum(UtY2, axis=0))
 
@@ -159,19 +181,31 @@ def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray):
     for j in range(Y2.shape[1]):
         a = alphas[best_idx[j]]
         Beta[:, j] = V @ (VtWtY[:, j] / (s2 + a))
-    Y_hat = Wa @ Beta
+
+    if use_gpu:
+        Y_hat = (Wa_t @ _torch.from_numpy(Beta.astype(np.float32)).cuda()).cpu().numpy().astype(np.float64)
+        del Wa_t, Y_t
+    else:
+        Y_hat = Wa @ Beta
     R = Y2 - Y_hat
     if Y.ndim == 1:
         return R[:, 0], Y_hat[:, 0]
     return R, Y_hat
 
 
-def acat_combine(pvals: np.ndarray, axis: int = -1) -> np.ndarray:
-    """Liu & Xie (2020) Cauchy Combination Test with asymptotic small-p branch."""
+def acat_combine(pvals: np.ndarray, weights: np.ndarray | None = None, axis: int = -1) -> np.ndarray:
+    """Liu & Xie (2020) weighted Cauchy Combination Test with asymptotic small-p branch."""
     p = np.asarray(pvals, dtype=np.float64)
     p = np.clip(p, 1e-300, 1.0 - 1e-4)
     t_elem = np.where(p < 1e-15, 1.0 / (np.pi * p), np.tan((0.5 - p) * np.pi))
-    t = np.mean(t_elem, axis=axis)
+    if weights is None:
+        t = np.mean(t_elem, axis=axis)
+    else:
+        w = np.asarray(weights, dtype=np.float64)
+        w_sum = float(np.sum(w))
+        if w_sum <= 1e-15:
+            return np.ones_like(np.mean(p, axis=axis))
+        t = np.sum(w * t_elem, axis=axis) / w_sum
     out = np.where(t > 1e14, 1.0 / (np.pi * t), 0.5 - np.arctan(t) / np.pi)
     return np.clip(out, 1e-300, 1.0)
 
@@ -193,7 +227,7 @@ def bh_fdr(pvals: np.ndarray) -> np.ndarray:
 
 
 def satterthwaite_chi2_pvalue(Q: float, tr1: float, tr2_eff: float) -> float:
-    """Satterthwaite-Welch generalized chi^2 tail probability (accepts kurtosis-corrected tr2_eff)."""
+    """Satterthwaite-Welch generalized chi^2 tail probability (Var = 2 * tr2_eff)."""
     if tr1 <= 1e-15 or tr2_eff <= 1e-15:
         return 1.0
     a = tr2_eff / tr1
@@ -204,13 +238,10 @@ def satterthwaite_chi2_pvalue(Q: float, tr1: float, tr2_eff: float) -> float:
 def gkf_exact_metric_pvalue(
     z_max: float, L_top: float, measure: float, boundary_measure: float, ndim: int = 2, two_sided: bool = True
 ) -> float:
-    """Expected-Euler-Characteristic (Adler-Taylor GKF) excursion probability in native 2D or 3D."""
+    """Smooth Expected-Euler-Characteristic (Adler-Taylor GKF) excursion probability in native 2D or 3D."""
     u = abs(float(z_max))
-    if u < 1.5:
-        return 1.0 - 1e-4
     L0 = 1.0
     if ndim == 3:
-        # 3D Adler-Taylor GKF: L3 = intrinsic 3D volume in metric units, L2 = 0.5 * Surf * (L3/Vol)^(2/3), L1 ~ (L3)^(1/3)
         L3 = max(float(L_top), 1.0)
         scale = (L3 / max(measure, 1e-12)) ** (1.0 / 3.0)
         L2 = 0.5 * boundary_measure * (scale ** 2)

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solstice-spatial"
-version = "0.3.0"
-description = "Unified parameter-free spatial operator framework for tissue domains, calibrated spatially variable genes, and physics-informed causal cell-cell communication"
+version = "0.4.0"
+description = "Unified zero-tuning spatial operator framework for tissue domains, calibrated spatially variable genes, and physics-informed causal cell-cell communication"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

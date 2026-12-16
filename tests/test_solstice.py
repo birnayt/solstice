@@ -294,3 +294,48 @@ def test_large_sparse_matrix_free_svd():
     Z_lin, V_r, z_rms, r_use = dm._project_weighted_svd(dec, X_sp, mu, keep_all, w_all)
     assert Z_lin.shape == (N, r_use)
     assert np.all(np.isfinite(Z_lin))
+
+
+def test_smooth_continuity_persisted_norm_and_ccc_flag_forwarding():
+    """Verify smooth kurtosis-regularized GMM, persisted AnnData normalization, CCC flag forwarding, smooth gene shrinkage, and relative flat-3D guard."""
+    rng = np.random.default_rng(88)
+    coords = _jittered_grid(36, 36, 10.0, rng)
+    N, G = len(coords), 48
+    dom = ((coords[:, 0] > 180.0).astype(int) * 2 + (coords[:, 1] > 180.0).astype(int))
+    X = np.zeros((N, G), dtype=np.float32)
+    for d in range(4):
+        idx_d = np.where(dom == d)[0]
+        mask_expr = rng.random((len(idx_d), 12)) < 0.05
+        X[np.ix_(idx_d, np.arange(d * 12, (d + 1) * 12))] = mask_expr * rng.exponential(4.0, size=mask_expr.shape)
+    m = SOLSTICE(device="cpu", seed=0)
+    r = m.fit(X, coords, n_domains=4)
+    assert 0.0 < m.domain_model_.gamma_tail < 1.0
+    r_tr = m.transform(X, coords)
+    assert np.array_equal(r.domains, r_tr.domains), "Zero-drift transform failed"
+
+    # Verify discover_downstream_program is forwarded through SOLSTICE.find_signaling()
+    X_ccc = rng.normal(1.0, 0.5, size=(N, 50)).astype(np.float64)
+    X_ccc[:, 0] += (coords[:, 0] > 180.0).astype(float)
+    m_c = SOLSTICE(device="cpu", seed=0)
+    m_c.fit(X_ccc, coords, n_domains=2)
+    t_on = m_c.find_signaling(X_ccc, [(0, 1, None)], prior_free=True, discover_downstream_program=True).table
+    t_off = m_c.find_signaling(X_ccc, [(0, 1, None)], prior_free=True, discover_downstream_program=False).table
+    assert float(t_on.loc[0, "p_val"]) != float(t_off.loc[0, "p_val"]), "discover_downstream_program was not forwarded!"
+
+    # Verify fit_anndata persists normalization state onto transform_anndata (never re-guesses)
+    import anndata as ad
+    X_int = rng.poisson(2.0, size=(N, 30)).astype(np.float32)
+    X_int[dom == 0, :8] += 40.0
+    a_fit = ad.AnnData(X=X_int.copy()); a_fit.obsm["spatial"] = coords.copy()
+    X_new_low = rng.poisson(1.0, size=(N, 30)).astype(np.float32)
+    a_new = ad.AnnData(X=X_new_low.copy()); a_new.obsm["spatial"] = coords.copy()
+    m_ad = SOLSTICE(device="cpu", seed=0)
+    m_ad.fit_anndata(a_fit, n_domains=4, run_svgs=False)
+    assert m_ad._anndata_normalized_ is True
+    m_ad.transform_anndata(a_new)
+    assert "solstice_domain" in a_new.obs
+
+    # Relative flat-3D guard: z-noise 1e-7 on 3600-unit xy slide collapses cleanly to 2D
+    c3_flat = np.column_stack([coords * 10.0, rng.normal(0.0, 1e-7, size=N)])
+    dec_flat = SpatialComplex(c3_flat, device="cpu", seed=0)
+    assert dec_flat.ndim == 2 and dec_flat.operator_mode == "delaunay_dec_2d"

@@ -144,8 +144,7 @@ def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
     good_tet = e_max_tet <= void_cut
     st = simplices[good_tet]
     if len(st) == 0:
-        # Degenerate flat/coplanar 3D slice -> fall back to scale-matched 3D kNN FV!
-        return _void_pruned_knn_nd(coords3d, h0, r_char, device="cpu")
+        return (*_void_pruned_knn_nd(coords3d, h0, r_char, device="cpu"), True)
 
     q = [coords3d[st[:, k]] for k in range(4)]
     # Exact signed tetrahedral volume = |det([q1-q0, q2-q0, q3-q0])| / 6
@@ -202,7 +201,7 @@ def _exact_delaunay_3d(coords3d: np.ndarray, h0: float, r_char: float):
         surf = float(np.sum(0.5 * np.linalg.norm(np.cross(fp1 - fp0, fp2 - fp0), axis=1)))
     else:
         surf = 6.0 * (vol ** (2.0 / 3.0))
-    return edges, elen, star0, star1, vol, surf
+    return edges, elen, star0, star1, vol, surf, False
 
 
 def _finalize_large_n_fv_weights(N: int, edges: np.ndarray, elen: np.ndarray, h0: float, ndim: int = 2):
@@ -332,7 +331,7 @@ def _void_pruned_knn_nd(coords: np.ndarray, h0: float, r_char: float, device: st
 class SpatialComplex:
     """Unified native 2D & 3D DEC spatial operator with transparent CPU / CUDA acceleration."""
 
-    def __init__(self, coords: np.ndarray, device: str = "auto", seed: int = 0):
+    def __init__(self, coords: np.ndarray, device: str = "auto", operator: str = "auto", seed: int = 0):
         raw_c = np.asarray(coords, dtype=np.float64)
         if raw_c.ndim != 2 or raw_c.shape[1] not in (2, 3):
             raise ValueError(f"coords must have shape (N, 2) or (N, 3), got {raw_c.shape}")
@@ -341,9 +340,11 @@ class SpatialComplex:
         if not np.all(np.isfinite(raw_c)):
             raise ValueError("coords contains NaN or Inf values.")
 
-        # Detect degenerate flat 3D slices (all z identical) and handle cleanly as 2D!
-        if raw_c.shape[1] == 3 and float(np.std(raw_c[:, 2])) <= 1e-12:
-            raw_c = raw_c[:, :2]
+        # Dimensionless relative flat-3D guard: collapse near-coplanar z slices cleanly to 2D
+        if raw_c.shape[1] == 3:
+            xy_scale = max(float(np.std(raw_c[:, 0])), float(np.std(raw_c[:, 1])), 1e-12)
+            if float(np.std(raw_c[:, 2])) <= 1e-6 * xy_scale:
+                raw_c = raw_c[:, :2]
 
         self.coords = raw_c
         self.N, self.ndim = self.coords.shape
@@ -362,12 +363,18 @@ class SpatialComplex:
             dk, _ = tree.query(q_pts, k=min(k_char, self.N), workers=-1)
         r_char = float(np.percentile(dk[:, -1], 95))
 
-        if self.ndim == 2 and self.N <= 200_000:
+        if operator not in ("auto", "delaunay", "knn_fv"):
+            raise ValueError(f"operator must be 'auto', 'delaunay', or 'knn_fv', got {operator!r}.")
+        use_delaunay = (
+            (operator == "delaunay")
+            or (operator == "auto" and ((self.ndim == 2 and self.N <= 200_000) or (self.ndim == 3 and self.N <= 60_000)))
+        )
+        if use_delaunay and self.ndim == 2:
             edges, elen, star0, star1, measure, boundary = _exact_delaunay_2d(self.coords, self.h0, r_char)
             self.operator_mode = "delaunay_dec_2d"
-        elif self.ndim == 3 and self.N <= 60_000:
-            edges, elen, star0, star1, measure, boundary = _exact_delaunay_3d(self.coords, self.h0, r_char)
-            self.operator_mode = "delaunay_dec_3d"
+        elif use_delaunay and self.ndim == 3:
+            edges, elen, star0, star1, measure, boundary, used_fb = _exact_delaunay_3d(self.coords, self.h0, r_char)
+            self.operator_mode = "scale_matched_knn_fv_3d" if used_fb else "delaunay_dec_3d"
         else:
             edges, elen, star0, star1, measure, boundary = _void_pruned_knn_nd(
                 self.coords, self.h0, r_char, device=self.device
@@ -516,10 +523,7 @@ class SpatialComplex:
                 else:
                     U = self._batch_pcg_cpu(A, rhs, tol=tol)
 
-        if leave_self_out:
-            K_diag = self.K.diagonal()
-            g_ii = np.clip(self.M_diag / (self.M_diag + (key ** 2) * K_diag + 1e-12), 0.0, 0.85)
-            U = (U - g_ii[:, None] * F2) / np.maximum(1.0 - g_ii[:, None], 0.15)
+        # Exact zero self-leakage is provided by K-fold spatial cross-fitting in ccc.py.
         return U[:, 0] if is_1d else U
 
     def clear_gpu_cache(self):
