@@ -1,20 +1,27 @@
 """
 Physics-Informed, Confounder-Controlled, Downstream-Verified Causal Cell-Cell Communication (Native 2D & 3D).
 
-v0.5.0 Unified Continuous Formulation (Zero Regime Switches):
+v0.5.1 Unified Continuous Formulation (Zero Regime Switches):
   1. Direct Exact 3-Fold Spatial Cross-Fitted Extracellular Diffusion on the Voronoi-DEC complex
      (0.0000 self-leakage and zero floating-point subtraction residuals across all dyadic scales).
   2. Smooth C^1 Unified Dual-Channel Instrument: blends normalized Receiver-Gated Spatial DiD
      and Dual Sender-Innovation linearly in instrument space z_uni = w1*z1n + w2*z2n using
-     noise-robust relative receptor heterogeneity rr = Var(R_res) / E[R_pos^2], avoiding hard
+     noise-robust relative receptor heterogeneity rr = Var(R_res) / E[R_pos^2] (w_het = rr / (rr + 0.01)), avoiding hard
      regime switches, abstention vetoes, tiny-noise discontinuities, and p-value OR-gate inflation.
   3. Exact Disjoint Spatial Checkerboard Two-Half Sample-Split OOF Downstream Discovery:
      trains gene weights strictly on half A and evaluates strictly on disjoint half B (and vice
      versa), fusing the two half-split p-values via Liu-Xie Cauchy Combination (eliminates leave-one-out
      degenerate U-statistic variance double-counting and selection bias under spatially
      independent / cell-permuted nulls).
-  4. Guaranteed-PSD Conley Sandwich with Exact Kish/Welch Effective-df Student-t Calibration
-     and Poisson Mean-Variance Heteroscedasticity Control on the Nonlinear/Bistable Pillar.
+  4. Multiscale Unit-Diagonal Guaranteed-PSD Conley Sandwich (dyadic scales dec.lams[:4]) with
+     Exact Kish/Welch Effective-df Student-t Calibration, {L,R}-Excluded Collider-Free U_nbr & Y_pc,
+     and FWL-Style Residualization on W_t_full and W_var.
+  5. Separate Sender-Receiver Spatial Co-Localization Diagnostic (coloc_p_val / coloc_q_val; NEVER fused into causal p_val):
+     Berger (1982) exact Intersection-Union Test p_par(ell) = max(p_arrival(ell), p_excess(ell))
+     testing BOTH positive cross-cell arrival Cov(R_c, u_{L,c}^{(-i)}(ell)) > 0 (exact zero under
+     cell-permuted nulls even for mutually exclusive cell-type markers) AND positive cross-cell
+     excess Cov(R_c, u_{L,c}^{(-i)}(ell) - L_c) > 0 (<= 0 for co-expressed same-cell marker pairs
+     with independent UMI shot noise), orthogonalized against smooth spatial geometry, multiscale density, and mesoscale background u_L^{(-i)}(ell_bg) (domain-collider-free).
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -134,27 +141,42 @@ def psd_dec_conley_pvalue_batch(
     var_hw = np.sum(S2, axis=0)
     df_eff = np.maximum((var_hw ** 2) / np.maximum(np.sum(S2 * S2, axis=0), 1e-30), 2.0)
 
-    if xi is None:
-        S_c = S - S.mean(axis=0, keepdims=True)
-        G0S = dec.G0 @ S_c
-        r1s = np.sum(S_c * G0S, axis=0) / np.maximum(np.sum(S_c * S_c, axis=0), 1e-18)
-        r1_max = float(np.clip(np.max(r1s), 1e-6, 0.92))
-        xi = float(np.clip(dec.h0 / max(-np.log(r1_max), 1.0 / 6.0), dec.h0, 6.0 * dec.h0))
+    z_eff = zm if mask is not None else z
+    EE = np.maximum(np.sum(E * E, axis=0), 1e-18)
+    # Single batched matrix [S (K cols), z_eff (1 col), E (K cols)] -> ONE resolvent solve per scale!
+    B_all = np.column_stack([S, z_eff, E])
 
-    xi_q = max(1.0, round(2.0 * xi / max(dec.h0, 1e-8)) / 2.0) * dec.h0
-    key = ("conley_d", round(xi_q / max(dec.h0, 1e-8), 2), int(seed))
-    if key not in dec._conley_cache:
-        rng = np.random.default_rng(seed + 777)
-        Zp = rng.normal(0.0, 1.0, size=(dec.N, 24))
-        Gp = dec.solve_resolvent(Zp, xi_q)
-        d_raw = np.mean(Gp ** 2, axis=1)
-        d_est = np.maximum(dec.solve_resolvent(d_raw, max(xi_q, 2.0 * dec.h0)), 0.25 * float(np.median(d_raw)))
-        dec._conley_cache[key] = 1.0 / np.sqrt(np.maximum(d_est, 1e-10))
-    inv_sqrt_d = dec._conley_cache[key]
+    def _conley_and_crh_at_scale(xi_val: float) -> np.ndarray:
+        xi_q = max(1.0, round(2.0 * xi_val / max(dec.h0, 1e-8)) / 2.0) * dec.h0
+        key = ("conley_d", round(xi_q / max(dec.h0, 1e-8), 2), int(seed))
+        if key not in dec._conley_cache:
+            rng = np.random.default_rng(seed + 777)
+            Zp = rng.normal(0.0, 1.0, size=(dec.N, 24))
+            Gp = dec.solve_resolvent(Zp, xi_q)
+            d_raw = np.mean(Gp ** 2, axis=1)
+            d_est = np.maximum(dec.solve_resolvent(d_raw, max(xi_q, 2.0 * dec.h0)), 0.25 * float(np.median(d_raw)))
+            dec._conley_cache[key] = 1.0 / np.sqrt(np.maximum(d_est, 1e-10))
+        inv_sqrt_d = dec._conley_cache[key]
+        GB = dec.solve_resolvent(inv_sqrt_d[:, None] * B_all, xi_q)
+        GS = GB[:, :K]
+        Gz = GB[:, K]
+        GE = GB[:, K + 1:]
+        vc = np.sum(GS * GS, axis=0)
+        Iz = max(1.0, float(np.sum(Gz * Gz)) / max(zz, 1e-18))
+        IE = np.maximum(1.0, np.sum(GE * GE, axis=0) / EE)
+        dz = Iz - 1.0
+        dE = np.maximum(IE - 1.0, 0.0)
+        # Exact Harmonic-Mean Clifford-Richardson-Hemon (1989) spatial effective-df VIF: 1 + HM((Iz-1)_+, (IE-1)_+)
+        vif_crh = 1.0 + (2.0 * dz * dE) / np.maximum(dz + dE, 1e-12)
+        return np.maximum(vc, var_hw * vif_crh)
 
-    GS = dec.solve_resolvent(inv_sqrt_d[:, None] * S, xi_q)
-    var_conley = np.sum(GS * GS, axis=0)
-    var_sum = np.maximum(var_hw, var_conley)
+    if xi is not None:
+        var_sum = np.maximum(var_hw, _conley_and_crh_at_scale(float(xi)))
+    else:
+        # Multiscale PSD Conley + Parseval-CRH envelope across dyadic scales dec.lams[:4] (1..8 h0)
+        var_sum = var_hw.copy()
+        for lam_c in dec.lams[:4]:
+            var_sum = np.maximum(var_sum, _conley_and_crh_at_scale(float(lam_c)))
     df_spatial = np.maximum(df_eff * (var_hw / np.maximum(var_sum, 1e-30)), 2.0)
     se_num = np.sqrt(np.maximum(var_sum, 1e-18))
     z_stats = zTy / se_num
@@ -227,7 +249,7 @@ def find_signaling(
         raise ValueError(f"X has {N} rows but SpatialComplex has {dec.N} cells.")
 
     empty_cols = [
-        "pair", "ligand", "receptor", "p_val", "q_val", "t_stat", "effect_r",
+        "pair", "ligand", "receptor", "p_val", "q_val", "coloc_p_val", "coloc_q_val", "t_stat", "effect_r",
         "length_scale", "length_scale_h0", "signaling_mode", "w_het", "born_t", "born_p",
     ]
     if lr_pairs is None or len(lr_pairs) == 0:
@@ -277,6 +299,7 @@ def find_signaling(
     dens_basis = multiscale_density_basis(dec.coords, dec)
     dens_lin = dens_basis[:, : min(5, dens_basis.shape[1])]
 
+    W_pure_geo = np.hstack([np.ones((N, 1), dtype=np.float64), poly, dens_basis])
     W_geo = np.hstack([D_oh, poly, dens_basis])
     W_sender = np.hstack([D_oh, dec.G0 @ D_oh, poly, dens_basis])
 
@@ -302,13 +325,18 @@ def find_signaling(
 
     R_bar_all = cross_fitted_field(dec, R_mat, 1.5 * dec.h0, fold_ids, n_folds=n_folds, is_contact=False)
     R_res_all, _ = gcv_ridge_residual(W_geo, R_mat, device=dev)
+    L_res_par_all, _ = gcv_ridge_residual(W_pure_geo, L_mat, device=dev) if any_untargeted else (None, None)
+    R_res_par_all, _ = gcv_ridge_residual(W_pure_geo, R_mat, device=dev) if any_untargeted else (None, None)
+    l2pos = {li: j for j, li in enumerate(uniq_L)}
     r2pos = {ri: j for j, ri in enumerate(uniq_R)}
 
-    u_pos_map, u_dL_map, dom_diff_map = {}, {}, {}
+    u_pos_map, u_dL_map, u_lres_map, dom_diff_map = {}, {}, {}, {}
+    idx_par_bg = min(4, len(scale_lams) - 1)
     for s_idx, slam in enumerate(scale_lams):
         is_c = (s_idx == 0)
         upos = cross_fitted_field(dec, L_pos_mat, float(slam), fold_ids, n_folds=n_folds, is_contact=is_c)
         udL = cross_fitted_field(dec, dL_clean, float(slam), fold_ids, n_folds=n_folds, is_contact=is_c)
+        ulr = cross_fitted_field(dec, L_res_par_all, float(slam), fold_ids, n_folds=n_folds, is_contact=is_c) if (any_untargeted and s_idx <= idx_par_bg) else None
         if is_c:
             dom_diff_map[s_idx] = np.hstack([dec.G0 @ D_oh, dec.solve_resolvent(D_oh, lam=2.0 * dec.h0)])
         else:
@@ -316,6 +344,8 @@ def find_signaling(
         for j, li in enumerate(uniq_L):
             u_pos_map[(li, s_idx)] = upos[:, j]
             u_dL_map[(li, s_idx)] = udL[:, j]
+            if ulr is not None:
+                u_lres_map[(li, s_idx)] = ulr[:, j]
 
     Y_res_all = None
     Y_pc_top = None
@@ -328,14 +358,34 @@ def find_signaling(
         sd_y = np.std(Y_res_all, axis=0)
         Y_res_all = np.where(sd_y[None, :] > 1e-8, Y_res_all / np.maximum(sd_y[None, :], 1e-8), 0.0)
         k_pc = min(6, G - 1, N - 1)
-        U_y, s_y, _ = randomized_svd(Y_res_all, n_components=k_pc, n_iter=2, random_state=seed)
-        Y_pc_top = U_y * s_y[None, :]
+        k_ybuf = min(32, N - 1, G)
+        if G <= 40:
+            U_ybuf, s_ybuf, Vt_ybuf = np.linalg.svd(Y_res_all, full_matrices=False)
+            U_ybuf, s_ybuf, V_ybuf = U_ybuf[:, :k_ybuf], s_ybuf[:k_ybuf], Vt_ybuf[:k_ybuf, :].T
+        else:
+            U_ybuf, s_ybuf, Vt_ybuf = randomized_svd(Y_res_all, n_components=k_ybuf, n_iter=2, random_state=seed)
+            V_ybuf = Vt_ybuf.T
+        Y_pc_top = U_ybuf[:, :k_pc] * s_ybuf[:k_pc][None, :]
 
         if any_untargeted:
             if control_neighborhood_composition:
-                Z_state, _ = exact_mp_subspace(X_dense, k_max=36, min_rank=8, max_rank=28, seed=seed)
+                X_mu_st = X_dense.mean(axis=0, keepdims=True)
+                X_sd_st = np.std(X_dense, axis=0, keepdims=True)
+                X_std_st = np.where(X_sd_st > 1e-8, (X_dense - X_mu_st) / np.maximum(X_sd_st, 1e-8), 0.0)
+                k_try_st = min(36, X_std_st.shape[0] - 1, X_std_st.shape[1] - 1)
+                U_st, s_st, Vt_st = randomized_svd(X_std_st, n_components=max(k_try_st, 1), n_iter=2, random_state=seed)
+                tau_mp_st = float(np.sqrt(X_std_st.shape[0]) + np.sqrt(X_std_st.shape[1]))
+                r_mp_st = int(np.clip(int(np.sum(s_st > tau_mp_st)), min(8, len(s_st)), min(28, len(s_st))))
+                Z_state = U_st[:, :r_mp_st] * s_st[:r_mp_st][None, :]
+                V_st = Vt_st[:r_mp_st, :].T
                 U_nbr_map = {
                     s_idx: cross_fitted_field(dec, Z_state, float(slam), fold_ids, n_folds=n_folds, is_contact=(s_idx == 0))
+                    for s_idx, slam in enumerate(scale_lams)
+                }
+                uniq_LR_st = sorted(set(uniq_L) | set(uniq_R))
+                lr2st = {gi: j for j, gi in enumerate(uniq_LR_st)}
+                u_std_LR_map = {
+                    s_idx: cross_fitted_field(dec, X_std_st[:, uniq_LR_st], float(slam), fold_ids, n_folds=n_folds, is_contact=(s_idx == 0))
                     for s_idx, slam in enumerate(scale_lams)
                 }
 
@@ -382,7 +432,14 @@ def find_signaling(
             use_nbr_ctrl = False
             use_oof_prog = False
         else:
-            T_targets = [Y_pc_top[:, c] for c in range(Y_pc_top.shape[1])]
+            # Exact Gram downdate excluding {li, ri} from Y_pc_top (eliminates measurement-error L-attenuation bias!)
+            a_l = s_ybuf * V_ybuf[li]
+            a_r = s_ybuf * V_ybuf[ri]
+            G_el = np.diag(s_ybuf ** 2) - np.outer(a_l, a_l) - np.outer(a_r, a_r)
+            ev_el, ew_el = np.linalg.eigh(G_el)
+            ord_el = np.argsort(ev_el)[::-1][:k_pc]
+            Y_pc_el = U_ybuf @ (ew_el[:, ord_el] * np.sqrt(np.maximum(ev_el[ord_el], 0.0))[None, :])
+            T_targets = [Y_pc_el[:, c] for c in range(Y_pc_el.shape[1])]
             one_sided = False
             use_nbr_ctrl = (U_nbr_map is not None)
             use_oof_prog = (discover_downstream_program and Y_oof_base is not None and Y_oof_base.shape[1] >= 1)
@@ -393,35 +450,45 @@ def find_signaling(
         ])
 
         Y_oof_clean = None
-        if use_oof_prog and w1 > 1e-6:
+        if use_oof_prog:
             elig = (oof_pool_idx != li) & (oof_pool_idx != ri)
             if np.any(elig):
                 Y_oof_clean, _ = gcv_ridge_residual(W_cell, Y_oof_base[:, elig], device=dev)
                 Y_oof_clean /= np.maximum(np.std(Y_oof_clean, axis=0, keepdims=True), 1e-8)
 
-        scale_pvals, scale_tstats, scale_r2s = [], [], []
+        scale_pvals, flux_scale_pvals, scale_tstats, scale_r2s = [], [], [], []
         best_inst = np.zeros(N, dtype=np.float64)
         best_r2 = -np.inf
+        L_res_par = L_res_par_all[:, l2pos[li]] if L_res_par_all is not None else None
+        R_res_par = R_res_par_all[:, r2pos[ri]] if R_res_par_all is not None else None
+        u_bg_par = u_lres_map.get((li, idx_par_bg), None)
 
         for s_idx, slam in enumerate(scale_lams):
             upos = u_pos_map[(li, s_idx)]
             udL = u_dL_map[(li, s_idx)]
 
-            W_t_full = np.hstack([W_cell, dom_diff_map[s_idx]])
+            W_t_base = np.hstack([W_cell, dom_diff_map[s_idx]])
+            if use_nbr_ctrl:
+                u_L_st = u_std_LR_map[s_idx][:, lr2st[li]]
+                u_R_st = u_std_LR_map[s_idx][:, lr2st[ri]]
+                U_nbr = U_nbr_map[s_idx] - np.outer(u_L_st, V_st[li]) - np.outer(u_R_st, V_st[ri])
+                W_t_full = np.hstack([W_t_base, U_nbr])
+            else:
+                U_nbr = None
+                W_t_full = W_t_base
             T_mat_raw = np.column_stack(T_targets)
             T_clean_mat, T_hat_mat = gcv_ridge_residual(W_t_full, T_mat_raw, device=dev)
             T_clean_mat = T_clean_mat / np.maximum(np.std(T_clean_mat, axis=0, keepdims=True), 1e-8)
 
             uc = upos - float(np.mean(upos))
             if use_nbr_ctrl:
-                U_nbr = U_nbr_map[s_idx]
                 uc_orth, _ = gcv_ridge_residual(np.hstack([W_geo, U_nbr]), uc, device=dev)
                 W_c1 = np.hstack([
                     W_t_full, R_res[:, None], uc_orth[:, None],
                     R_bar_cf[:, None], (R_bar_cf * uc_orth)[:, None],
-                    U_nbr, R_res[:, None] * U_nbr, R_res[:, None] * poly, R_res[:, None] * dens_lin,
+                    R_res[:, None] * U_nbr, R_res[:, None] * poly, R_res[:, None] * dens_lin,
                 ])
-                W_c2 = np.hstack([W_t_full, U_nbr])
+                W_c2 = W_t_full
             else:
                 uc_orth = uc
                 W_c1 = np.hstack([
@@ -496,15 +563,14 @@ def find_signaling(
                         pillar_ps.append(float(acat_combine(np.array(p_oof_halves))))
 
                 # Pillar 3: Nonlinear Hill & Poisson Mean-Variance-Controlled Bistable Switch
-                if include_nonlinear and w1 > 1e-6 and float(np.std(R_res)) > 1e-8:
+                if include_nonlinear and float(np.std(R_res)) > 1e-8:
                     uh_raw = np.tanh(uc_orth / max(float(np.std(uc_orth)), 1e-8))
                     if use_nbr_ctrl:
-                        U_nbr = U_nbr_map[s_idx]
                         uh_orth, _ = gcv_ridge_residual(np.hstack([W_geo, U_nbr, uc_orth[:, None]]), uh_raw, device=dev)
                         W_h = np.hstack([
                             W_t_full, R_res[:, None], uh_orth[:, None],
                             R_bar_cf[:, None], (R_bar_cf * uh_orth)[:, None],
-                            U_nbr, R_res[:, None] * U_nbr, R_res[:, None] * poly, R_res[:, None] * dens_lin,
+                            R_res[:, None] * U_nbr, R_res[:, None] * poly, R_res[:, None] * dens_lin,
                         ])
                     else:
                         uh_orth, _ = gcv_ridge_residual(W_geo, uh_raw, device=dev)
@@ -525,26 +591,44 @@ def find_signaling(
                             t2_sd = np.std(T2c_mat, axis=0)
                             good_t2 = t2_sd > 1e-8
                             nl_p = []
+                            tsh, p2sh, ppsh, _ = psd_dec_conley_pvalue_batch(dec, zhn, T_clean_mat, xi=None, seed=seed)
+                            rsh = (zhn @ T_clean_mat) / N
+                            nl_p.extend((ppsh if one_sided else p2sh).tolist())
+                            ch_tstats.extend((tsh if one_sided else np.abs(tsh)).tolist())
+                            ch_r2s.extend((rsh if one_sided else np.abs(rsh)).tolist())
                             if np.any(good_t2):
-                                T2n = T2c_mat[:, good_t2] / t2_sd[good_t2][None, :]
-                                Y_batch2 = np.column_stack([T_clean_mat, T2n])
-                                ts2b, p2s2b, pps2b, _ = psd_dec_conley_pvalue_batch(dec, zhn, Y_batch2, xi=None, seed=seed)
-                                k_tc = T_clean_mat.shape[1]
-                                rs2b = (zhn @ Y_batch2) / N
-                                nl_p.extend((pps2b[:k_tc] if one_sided else p2s2b[:k_tc]).tolist())
-                                nl_p.extend(pps2b[k_tc:].tolist())
-                                ch_tstats.extend((ts2b[:k_tc] if one_sided else np.abs(ts2b[:k_tc])).tolist())
-                                ch_tstats.extend(ts2b[k_tc:].tolist())
-                                ch_r2s.extend((rs2b[:k_tc] if one_sided else np.abs(rs2b[:k_tc])).tolist())
-                                ch_r2s.extend(rs2b[k_tc:].tolist())
-                            else:
-                                tsh, p2sh, ppsh, _ = psd_dec_conley_pvalue_batch(dec, zhn, T_clean_mat, xi=None, seed=seed)
-                                rsh = (zhn @ T_clean_mat) / N
-                                nl_p.extend((ppsh if one_sided else p2sh).tolist())
-                                ch_tstats.extend((tsh if one_sided else np.abs(tsh)).tolist())
-                                ch_r2s.extend((rsh if one_sided else np.abs(rsh)).tolist())
+                                zh_var, _ = gcv_ridge_residual(W_var, zh_uni, device=dev)
+                                if np.std(zh_var) > 1e-8:
+                                    zh_vn = zh_var / np.std(zh_var)
+                                    T2n = T2c_mat[:, good_t2] / t2_sd[good_t2][None, :]
+                                    ts2v, _, pps2v, _ = psd_dec_conley_pvalue_batch(dec, zh_vn, T2n, xi=None, seed=seed)
+                                    rs2v = (zh_vn @ T2n) / N
+                                    nl_p.extend(pps2v.tolist())
+                                    ch_tstats.extend(ts2v.tolist())
+                                    ch_r2s.extend(rs2v.tolist())
                             if nl_p:
                                 pillar_ps.append(float(acat_combine(np.array(nl_p))))
+
+            # Paracrine Laplacian Excess Intersection-Union Test (prior-free mode, scales < ell_bg):
+            # Berger IUT: max(p_arr, p_exc) requires BOTH Cov(R_c, u_c) > 0 AND Cov(R_c, u_c - L_c) > 0!
+            if (not one_sided) and (s_idx < idx_par_bg) and (u_bg_par is not None):
+                u_s_raw = u_lres_map[(li, s_idx)]
+                d_u_raw = u_s_raw - L_res_par
+                W_par = np.hstack([W_pure_geo, u_bg_par[:, None]])
+                M_par, _ = gcv_ridge_residual(W_par, np.column_stack([R_res_par, u_s_raw, d_u_raw]), device=dev)
+                R_par, u_par, d_u_c = M_par[:, 0], M_par[:, 1], M_par[:, 2]
+                if np.std(R_par) > 1e-8 and np.std(u_par) > 1e-8 and np.std(d_u_c) > 1e-8:
+                    R_pn = R_par / np.std(R_par)
+                    u_pn = u_par / np.std(u_par)
+                    d_un = d_u_c / np.std(d_u_c)
+                    # Batch both arrival & excess into ONE 2-column Conley sandwich call (zero extra overhead!)
+                    t_2, _, pp_2, _ = psd_dec_conley_pvalue_batch(dec, R_pn, np.column_stack([u_pn, d_un]), xi=None, seed=seed)
+                    p_iut = float(max(pp_2[0], pp_2[1]))
+                    t_iut = float(min(t_2[0], t_2[1]))
+                    r_iut = float(min((u_pn @ R_pn) / N, (d_un @ R_pn) / N))
+                    flux_scale_pvals.append(p_iut)
+                else:
+                    flux_scale_pvals.append(1.0)
 
             p_s = float(acat_combine(np.array(pillar_ps))) if pillar_ps else 1.0
             t_s = float(max(ch_tstats)) if ch_tstats else 0.0
@@ -556,7 +640,9 @@ def find_signaling(
                 best_r2 = r2_s
                 best_inst = w_inst
 
-        p_pair = float(acat_combine(np.array(scale_pvals)))
+        p_causal = float(acat_combine(np.array(scale_pvals)))
+        p_flux = float(acat_combine(np.array(flux_scale_pvals))) if flux_scale_pvals else np.nan
+        p_pair = p_causal
         best_s = int(np.argmax(scale_r2s))
         lam_hat = float(scale_lams[best_s])
         if 0 < best_s < len(scale_r2s) - 1:
@@ -594,6 +680,7 @@ def find_signaling(
             "ligand": gene_names[li] if gene_names is not None else li,
             "receptor": gene_names[ri] if gene_names is not None else ri,
             "p_val": p_pair,
+            "coloc_p_val": p_flux,
             "t_stat": float(max(scale_tstats)),
             "effect_r": float(max(scale_r2s)),
             "length_scale": lam_hat,
@@ -605,5 +692,15 @@ def find_signaling(
         })
 
     table = pd.DataFrame(rows_out)
-    table["q_val"] = bh_fdr(table["p_val"].to_numpy()) if len(table) > 0 else np.array([])
+    if len(table) > 0:
+        table["q_val"] = bh_fdr(table["p_val"].to_numpy())
+        fp = table["coloc_p_val"].to_numpy(dtype=np.float64)
+        fq = np.full(len(table), np.nan, dtype=np.float64)
+        fin = np.isfinite(fp)
+        if np.any(fin):
+            fq[fin] = bh_fdr(fp[fin])
+        table["coloc_q_val"] = fq
+    else:
+        table["q_val"] = np.array([])
+        table["coloc_q_val"] = np.array([])
     return CCCResult(table=table, downstream_matrix=downstream_mat)

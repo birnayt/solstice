@@ -8,7 +8,7 @@ from .svg import find_svgs, SVGResult
 from .ccc import find_signaling, CCCResult
 from .anndata_io import SOLSTICE
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 __all__ = [
     "SOLSTICE",
     "SpatialComplex",

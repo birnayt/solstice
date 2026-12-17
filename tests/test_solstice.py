@@ -413,10 +413,39 @@ def test_tilted_coplanar_3d_section_projects_isometrically_to_2d():
     tab_tilted = find_svgs(dec_tilted, X, seed=0).table
     assert int((tab_tilted["q_val"] < 0.05).sum()) == 0
 
-    # Genuine 3D point clouds stay 3D
     coords_3d = rng.uniform(0.0, 100.0, size=(200, 3))
     dec_3d = SpatialComplex(coords_3d, device="cpu", seed=0)
     assert dec_3d.ndim == 3 and dec_3d.G0.nnz > 0
+
+
+def test_paracrine_laplacian_excess_recovers_cross_cell_paracrine_and_rejects_same_cell_markers():
+    """Verify Paracrine Laplacian Excess Cov(R_c, u_L^{(-i)} - L_c) > 0 detects cross-cell paracrine rings while rejecting co-expressed same-cell marker pairs and random nulls."""
+    rng = np.random.default_rng(2026)
+    coords = _jittered_grid(45, 45, 10.0, rng)
+    N, G = len(coords), 60
+    X = rng.normal(0.0, 0.8, size=(N, G)).astype(np.float64)
+    m = SOLSTICE(device="cpu", seed=0)
+    m.fit(X, coords, n_domains=2)
+    centers = np.array([[80,80],[220,80],[360,80],[150,220],[300,220],[80,360],[220,360],[360,360]], dtype=float)
+    for cx, cy in centers:
+        dist = np.hypot(coords[:, 0] - cx, coords[:, 1] - cy)
+        core = dist < 18.0
+        ring = (dist >= 18.0) & (dist < 38.0)
+        # True cross-cell paracrine pair: sender core L=0 -> adjacent receiver ring R=1
+        X[core, 0] += 3.0
+        X[ring, 1] += 3.0
+        # Co-expressed same-cell marker decoy: M1=2 and M2=3 both expressed in the EXACT same core cells!
+        X[core, 2] += 3.0
+        X[core, 3] += 3.0
+    pairs = [(0, 1, None), (2, 3, None)] + [(2 * k, 2 * k + 1, None) for k in range(2, 15)]
+    tab = m.find_signaling(X, pairs, prior_free=True).table
+    assert float(tab.loc[0, "coloc_p_val"]) < 0.05 and float(tab.loc[0, "coloc_p_val"]) < float(tab.loc[1, "coloc_p_val"]), f"Missed cross-cell co-localization ring: {tab.loc[0].to_dict()}"
+    assert float(tab.loc[1, "coloc_p_val"]) > 0.20, f"Same-cell marker decoy leaked into paracrine excess: p={tab.loc[1, 'coloc_p_val']}"
+    assert int(np.sum(tab.iloc[2:]["q_val"] < 0.05)) <= 1, "Paracrine Laplacian excess inflated null decoys!"
+    # Mutually-exclusive markers on shuffled coordinates must NOT inflate paracrine IUT (Cov(R, u_L) == 0!)
+    X_shuf = X[rng.permutation(N)]
+    tab_sh = m.find_signaling(X_shuf, [(0, 1, None), (2, 3, None)], prior_free=True).table
+    assert float(tab_sh.loc[0, 'coloc_p_val']) > 0.05, f"Shuffled mutually-exclusive pair leaked into paracrine IUT: {tab_sh.loc[0, 'coloc_p_val']}"
 
 
 def test_find_signaling_handles_categorical_float_and_negative_domains():
@@ -440,17 +469,31 @@ def test_find_signaling_handles_categorical_float_and_negative_domains():
     assert np.allclose(t_cat, t_int, rtol=1e-12, atol=1e-12)
     assert np.allclose(t_flt, t_int, rtol=1e-12, atol=1e-12)
 
-    # -1 unassigned labels must form their own confounder level, never alias the last domain (2).
     unassigned = rng.random(len(xy)) < 0.1
-    dom_neg = dom_int.copy()
-    dom_neg[unassigned] = -1
-    dom_own = dom_int.copy()
-    dom_own[unassigned] = 3
-    dom_merged = dom_int.copy()
-    dom_merged[unassigned] = 2
+    dom_neg = dom_int.copy(); dom_neg[unassigned] = -1
+    dom_own = dom_int.copy(); dom_own[unassigned] = 3
+    dom_merged = dom_int.copy(); dom_merged[unassigned] = 2
 
     t_neg = find_signaling(dec, X, dom_neg, pairs, include_nonlinear=False, seed=0).table["t_stat"].to_numpy()
     t_own = find_signaling(dec, X, dom_own, pairs, include_nonlinear=False, seed=0).table["t_stat"].to_numpy()
     t_merged = find_signaling(dec, X, dom_merged, pairs, include_nonlinear=False, seed=0).table["t_stat"].to_numpy()
     assert np.allclose(t_neg, t_own, rtol=1e-12, atol=1e-12)
     assert not np.allclose(t_neg, t_merged, rtol=1e-4, atol=1e-4)
+
+
+def test_smooth_high_baseline_protein_null_and_collider_free_channel2_calibration():
+    """Multiscale PSD Conley + {L,R}-excluded U_nbr must stay calibrated even on strongly smooth high-baseline continuous protein nulls (mean=0.80, smooth sd=0.08, white sd=0.035)."""
+    rng = np.random.default_rng(123)
+    coords = _jittered_grid(40, 40, 10.0, rng)
+    N, G = len(coords), 25
+    from solstice.geometry import SpatialComplex
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    raw_sm = dec.solve_resolvent(rng.normal(0.0, 1.0, size=(N, G)), lam=4.0 * dec.h0)
+    raw_sm /= np.maximum(np.std(raw_sm, axis=0, keepdims=True), 1e-8)
+    X = 0.80 + 0.08 * raw_sm + rng.normal(0.0, 0.035, size=(N, G))
+    m = SOLSTICE(device="cpu", seed=0)
+    m.fit(X, coords, n_domains=4)
+    pairs = [(2 * k, 2 * k + 1, None) for k in range(10)]
+    tab = m.find_signaling(X, pairs, prior_free=True, include_nonlinear=True, discover_downstream_program=False).table
+    assert int(np.sum(tab["q_val"] < 0.05)) == 0, f"Smooth high-baseline protein null inflated: {int(np.sum(tab['q_val'] < 0.05))}/10"
+    assert int(np.sum(tab["coloc_q_val"] < 0.05)) == 0, f"Smooth null leaked into coloc_q_val: {int(np.sum(tab['coloc_q_val'] < 0.05))}/10"
