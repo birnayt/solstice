@@ -150,7 +150,7 @@ def test_ccc_shuffled_skewed_null_and_constant_positive_receptor():
 
     # 2. Strictly constant positive receptor R == 2.5 everywhere (zero variance!) + true paracrine PDE!
     L_true = np.maximum(0.0, 2.5 * np.sin(2 * np.pi * coords[:, 0] / 180.0) * np.cos(2 * np.pi * coords[:, 1] / 180.0) + rng.normal(0, 0.2, N))
-    u_true = dec.solve_resolvent(L_true, lam=3.0 * dec.h0, leave_self_out=False)
+    u_true = dec.solve_resolvent(L_true, lam=3.0 * dec.h0)
     X_c = rng.normal(1.0, 0.4, size=(N, 30))
     X_c[:, 0] = L_true
     X_c[:, 1] = 2.5  # Strictly constant positive receptor!
@@ -323,7 +323,7 @@ def test_smooth_continuity_persisted_norm_and_ccc_flag_forwarding():
     assert float(t_on.loc[0, "p_val"]) != float(t_off.loc[0, "p_val"]), "discover_downstream_program was not forwarded!"
 
     # Verify fit_anndata persists normalization state onto transform_anndata (never re-guesses)
-    import anndata as ad
+    ad = pytest.importorskip("anndata")
     X_int = rng.poisson(2.0, size=(N, 30)).astype(np.float32)
     X_int[dom == 0, :8] += 40.0
     a_fit = ad.AnnData(X=X_int.copy()); a_fit.obsm["spatial"] = coords.copy()
@@ -497,3 +497,188 @@ def test_smooth_high_baseline_protein_null_and_collider_free_channel2_calibratio
     tab = m.find_signaling(X, pairs, prior_free=True, include_nonlinear=True, discover_downstream_program=False).table
     assert int(np.sum(tab["q_val"] < 0.05)) == 0, f"Smooth high-baseline protein null inflated: {int(np.sum(tab['q_val'] < 0.05))}/10"
     assert int(np.sum(tab["coloc_q_val"] < 0.05)) == 0, f"Smooth null leaked into coloc_q_val: {int(np.sum(tab['coloc_q_val'] < 0.05))}/10"
+
+
+def test_v060_amg_pcg_converges_across_long_scales_without_warning():
+    """Verify multilevel aggregation AMG-PCG converges cleanly (0 warnings) up to lam = 64 h0."""
+    import warnings
+    rng = np.random.default_rng(101)
+    coords = rng.uniform(0.0, 120.0, size=(12_000, 2))
+    dec = SpatialComplex(coords, device="cpu", operator="knn_fv", seed=0)
+    F = rng.normal(0.0, 1.0, size=(12_000, 3))
+    with warnings.catch_warnings(record=True) as wrec:
+        warnings.simplefilter("always")
+        U16 = dec.solve_resolvent(F, 16.0 * dec.h0, tol=1e-4)
+        U64 = dec.solve_resolvent(F, 64.0 * dec.h0, tol=1e-4)
+    assert len(wrec) == 0, f"AMG-PCG emitted convergence warning: {[str(w.message) for w in wrec]}"
+    assert np.all(np.isfinite(U16)) and np.all(np.isfinite(U64))
+
+
+def test_v060_multisample_overlapping_slides_and_batch_centering():
+    """Verify samples= isolates overlapping slides (0 cross-sample edges) and removes donor batch shift."""
+    rng = np.random.default_rng(102)
+    c_a = _jittered_grid(20, 20, 10.0, rng)
+    c_b = _jittered_grid(20, 20, 10.0, rng)  # exact overlapping (0,0) frame!
+    coords = np.vstack([c_a, c_b])
+    samples = np.array(["donor_A"] * len(c_a) + ["donor_B"] * len(c_b))
+    dec = SpatialComplex(coords, samples=samples, device="cpu", seed=0)
+    assert dec.n_samples == 2
+    cross = int(np.sum(dec.sample_codes[dec.edges[:, 0]] != dec.sample_codes[dec.edges[:, 1]]))
+    assert cross == 0, f"Overlapping slides leaked {cross} cross-sample edges!"
+
+    # Plant identical left/right anatomical domains + huge donor batch offset (+5.0 on donor_B!)
+    y_true = (coords[:, 0] > 100.0).astype(int)
+    X = rng.normal(0.0, 0.5, size=(len(coords), 20))
+    X[y_true == 1, :5] += 2.5
+    X[samples == "donor_B", :] += 5.0
+    m = SOLSTICE(device="cpu", seed=0)
+    res = m.fit(X, coords, n_domains=2, samples=samples)
+    ari = adjusted_rand_score(y_true, res.domains)
+    assert ari > 0.90, f"Donor batch shift corrupted multi-sample domains: ARI={ari:.3f}"
+
+
+def test_v060_anisotropic_serial_section_3d_prism_coupling():
+    """Verify stacked 3D serial sections (z-gap >> xy spacing) connect across adjacent slices with accurate volume."""
+    rng = np.random.default_rng(103)
+    slices = []
+    for k in range(4):
+        xy = _jittered_grid(15, 15, 10.0, rng)
+        slices.append(np.column_stack([xy, np.full(len(xy), k * 100.0)]))
+    coords = np.vstack(slices)
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    assert dec.operator_mode == "serial_section_dec_3d"
+    cross = int(np.sum(np.abs(coords[dec.edges[:, 0], 2] - coords[dec.edges[:, 1], 2]) > 50.0))
+    assert cross >= 400, f"Expected strong inter-slice prism coupling, got {cross} edges"
+    # True slab volume ~ 140 * 140 * 400 = 7.84e6
+    assert 3e6 < dec.area < 1.5e7, f"Unexpected serial-section volume: {dec.area:.2e}"
+
+
+def test_v060_uncapped_dyadic_cv_rescues_low_umi_subcellular_bins():
+    """Verify self-stopping uncapped CV ladder scales past 4 h0 on 2 UMI/bin sub-cellular stripes."""
+    rng = np.random.default_rng(104)
+    gx, gy = np.meshgrid(np.arange(60, dtype=float), np.arange(60, dtype=float))
+    coords = np.column_stack([gx.ravel(), gy.ravel()])
+    true_st = (coords[:, 0] // 15).astype(int)
+    lam = np.full((len(coords), 400), 2.5 / 400.0)
+    for k in range(4):
+        lam[true_st == k, k * 8 : (k + 1) * 8] *= 10.0
+    X = sp.csr_matrix(rng.poisson(lam).astype(np.float64))
+    m = SOLSTICE(device="cpu", seed=0)
+    res = m.fit(X, coords, n_domains=4)
+    ari = adjusted_rand_score(true_st, res.domains)
+    assert res.lam_ratio >= 8.0, f"Expected uncapped CV to choose lam_ratio >= 8, got {res.lam_ratio}"
+    assert ari > 0.65, f"Low-UMI sub-cellular stripes failed: ARI={ari:.3f}"
+
+
+def test_v060_raw_integer_counts_detector_across_flagship_assays():
+    """Verify _is_raw_integer_counts detects low-max Xenium-5K/Visium-HD counts while rejecting log1p and binary."""
+    from solstice.anndata_io import _is_raw_integer_counts
+    rng = np.random.default_rng(105)
+    assert _is_raw_integer_counts(sp.csr_matrix(rng.poisson(0.15, size=(500, 100)).clip(0, 6).astype(np.float32))) is True
+    assert _is_raw_integer_counts(sp.csr_matrix(rng.poisson(0.02, size=(500, 100)).clip(0, 2).astype(np.float32))) is True
+    assert _is_raw_integer_counts(np.log1p(rng.poisson(2.0, size=(200, 50)).astype(np.float64))) is False
+    assert _is_raw_integer_counts(rng.integers(0, 2, size=(200, 50)).astype(np.float32)) is False
+
+
+def test_v060_welch_nyquist_grid_preserves_full_resolution_and_hermitian_dof():
+    """Verify NyquistGrid activates Welch tiling above max_dim while preserving dx=0.5*h0 and exact rfftn DOF."""
+    from solstice.geometry import NyquistGrid
+    rng = np.random.default_rng(106)
+    coords = rng.uniform(0.0, 400.0, size=(5000, 2))
+    ng = NyquistGrid(coords, h0=0.5, L_omega=565.0, max_dim=256)
+    assert ng.use_welch is True
+    assert abs(ng.dx - 0.25) < 1e-9
+    # Exact DOF conservation: 2*(unique - real) + real == prod(shape)
+    dof = 2 * int(np.sum(ng.unique_mask & (~ng.real_mask))) + int(np.sum(ng.real_mask))
+    assert dof == int(np.prod(ng.shape))
+    P = ng.power_spectrum_1d(rng.normal(0.0, 1.0, size=5000))
+    assert P.shape == ng.k2.shape and np.all(np.isfinite(P))
+
+
+def test_v060_matrix_free_sparse_ccc_parity_and_no_densification():
+    """Verify _prepare_sparse_transcriptome_state matches dense CCC cleanly on sparse counts."""
+    rng = np.random.default_rng(107)
+    coords = _jittered_grid(20, 20, 10.0, rng)
+    N, G = len(coords), 40
+    X_raw = sp.random(N, G, density=0.15, format="csr", random_state=107, dtype=np.float64).toarray()
+    X_raw = np.abs(X_raw)
+    # Plant 4 dominant co-expressed biological modules so top-4 singular values are well-separated from MP bulk
+    for m_i in range(4):
+        f_m = np.maximum(0.0, rng.normal(0.5, 1.0, size=N))
+        X_raw[:, m_i * 5 : (m_i + 1) * 5] += 3.0 * f_m[:, None]
+    X_sp = sp.csr_matrix(X_raw)
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    dom = (coords[:, 0] > 100.0).astype(int)
+    from solstice.ccc import _prepare_sparse_transcriptome_state, _spatial_poly_basis, multiscale_density_basis
+    W_geo = np.hstack([np.eye(2)[dom], _spatial_poly_basis(dec), multiscale_density_basis(coords, dec)])
+    out_sp = _prepare_sparse_transcriptome_state(X_sp, X_sp.tocsc(), W_geo, dec, 12, True, True, True, 0)
+    U_sp, s_sp, V_sp, _, _, _, _, oof_idx, Y_pool_sp, proj_fn = out_sp
+    assert U_sp.shape == (N, 12) and np.all(np.isfinite(s_sp)) and np.all(s_sp > 0)
+    from solstice.canonical import gcv_ridge_residual
+    Y_d, _ = gcv_ridge_residual(W_geo, X_raw, device="cpu")
+    Y_d /= np.maximum(np.std(Y_d, axis=0, keepdims=True), 1e-8)
+    _, s_dense, _ = np.linalg.svd(Y_d, full_matrices=False)
+    assert np.allclose(s_sp[:4], s_dense[:4], rtol=1e-3), f"Sparse vs dense top-4 singular values diverged: {s_sp[:4]} vs {s_dense[:4]}"
+    assert np.allclose(Y_pool_sp, Y_d[:, oof_idx], atol=1e-10)
+    wn = rng.normal(0.0, 1.0, size=N)
+    assert np.allclose(proj_fn(wn), (wn @ Y_d) / N, atol=1e-10)
+
+
+def test_v060_uncapped_auto_k_resolves_k16_and_keeps_null_k1():
+    """Verify self-extending uncapped auto-K resolves K > 12 spatial grids while returning K=1 on shuffled nulls."""
+    rng = np.random.default_rng(108)
+    gx, gy = np.meshgrid(np.arange(64, dtype=float), np.arange(64, dtype=float))
+    coords = np.column_stack([gx.ravel(), gy.ravel()])
+    true_k16 = (coords[:, 0] // 16).astype(int) * 4 + (coords[:, 1] // 16).astype(int)
+    X = rng.normal(0.0, 0.35, size=(len(coords), 32))
+    for k in range(16):
+        X[true_k16 == k, 2 * k : 2 * k + 2] += 4.5
+    m = SOLSTICE(device="cpu", seed=0)
+    res = m.fit(X, coords, n_domains=None)
+    assert res.n_domains >= 13, f"Uncapped auto-K failed to extend past 12: got K={res.n_domains}"
+    assert adjusted_rand_score(true_k16, res.domains) > 0.85
+    res_null = m.fit(X[rng.permutation(len(coords))], coords, n_domains=None)
+    assert res_null.n_domains == 1, f"Shuffled null returned K={res_null.n_domains} != 1"
+
+
+def test_v060_serial_section_3d_exact_h0_no_lattice_false_positive_and_over_64_slices():
+    """Verify M2 & M3: isotropic 3D lattice is NOT misclassified, aligned serial slices keep exact h0==lams[0], and >64 slices work without cap."""
+    # 1. Isotropic 8x8x8 3D lattice (dx=dy=dz=10) must NOT trigger serial_section_dec_3d!
+    gx, gy, gz = np.meshgrid(np.arange(8) * 10.0, np.arange(8) * 10.0, np.arange(8) * 10.0)
+    c_iso = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
+    dec_iso = SpatialComplex(c_iso, device="cpu", seed=0)
+    assert dec_iso.operator_mode == "delaunay_dec_3d", f"Isotropic lattice misclassified as {dec_iso.operator_mode}"
+    assert abs(dec_iso.h0 - 10.0) < 1e-6
+
+    # 2. Aligned 6-slice serial stack (dx=dy=10, dz=100) must keep exact h0 == 10.0 == dec.lams[0]!
+    gx2, gy2 = np.meshgrid(np.arange(10) * 10.0, np.arange(10) * 10.0)
+    xy = np.column_stack([gx2.ravel(), gy2.ravel()])
+    c_aln = np.vstack([np.column_stack([xy, np.full(len(xy), k * 100.0)]) for k in range(6)])
+    dec_aln = SpatialComplex(c_aln, device="cpu", seed=0)
+    assert dec_aln.operator_mode == "serial_section_dec_3d"
+    assert abs(dec_aln.h0 - 10.0) < 1e-6 and abs(dec_aln.h0 - dec_aln.lams[0]) < 1e-6
+
+    # 3. 66 serial sections (> 64!) must still use serial_section_dec_3d with strong inter-slice coupling (zero 64-plane cap!)
+    gx3, gy3 = np.meshgrid(np.arange(4) * 10.0, np.arange(4) * 10.0)
+    xy3 = np.column_stack([gx3.ravel(), gy3.ravel()])
+    c_66 = np.vstack([np.column_stack([xy3, np.full(len(xy3), k * 100.0)]) for k in range(66)])
+    dec_66 = SpatialComplex(c_66, device="cpu", seed=0)
+    assert dec_66.operator_mode == "serial_section_dec_3d"
+    cross66 = int(np.sum(np.abs(c_66[dec_66.edges[:, 0], 2] - c_66[dec_66.edges[:, 1], 2]) > 50.0))
+    assert cross66 >= 1000
+
+
+def test_v060_oof_smoothness_is_gene_column_order_invariant():
+    """Verify M4: REML OOF smoothness estimation is invariant to permuting gene columns."""
+    rng = np.random.default_rng(109)
+    coords = _jittered_grid(25, 25, 10.0, rng)
+    N = len(coords)
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    sm = dec.solve_resolvent(rng.normal(0.0, 1.0, size=(N, 32)), lam=5.0 * dec.h0)
+    sm /= np.std(sm, axis=0, keepdims=True)
+    wh = rng.normal(0.0, 1.0, size=(N, 32))
+    from solstice.ccc import _MultiSampleREMLFFT
+    eng = _MultiSampleREMLFFT(dec, W_geo=None, seed=0)
+    ell_a, h2_a = eng.estimate_pool_smoothness(np.hstack([wh, sm]))
+    ell_b, h2_b = eng.estimate_pool_smoothness(np.hstack([sm, wh]))
+    assert abs(ell_a - ell_b) < 1e-9 and abs(h2_a - h2_b) < 1e-9

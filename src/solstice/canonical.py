@@ -1,11 +1,10 @@
 """
-Mathematical canonicalization primitives for SOLSTICE (native 2D & 3D, zero tuning knobs).
+Mathematical canonicalization primitives for SOLSTICE v0.6.0 (native 2D & 3D, zero tuning knobs).
 """
 from __future__ import annotations
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.stats import chi2, norm
-from sklearn.utils.extmath import randomized_svd
 
 try:
     import torch as _torch
@@ -15,81 +14,27 @@ except Exception:
     _HAS_TORCH = False
 
 
-def marchenko_pastur_median(beta: float) -> float:
-    """Numerical median of the Marchenko-Pastur law with aspect ratio beta in (0, 1]."""
-    beta = float(np.clip(beta, 1e-4, 1.0))
-    lam_minus = (1.0 - np.sqrt(beta)) ** 2
-    lam_plus = (1.0 + np.sqrt(beta)) ** 2
-    grid = np.linspace(lam_minus + 1e-12, lam_plus - 1e-12, 1000)
-    pdf = np.sqrt(np.maximum(0.0, (lam_plus - grid) * (grid - lam_minus))) / (
-        2.0 * np.pi * beta * grid
-    )
-    cdf = np.cumsum(0.5 * (pdf[:-1] + pdf[1:]) * np.diff(grid))
-    cdf = np.concatenate([[0.0], cdf])
-    if cdf[-1] <= 0.0:
-        return 1.0
-    cdf /= cdf[-1]
-    return float(np.interp(0.5, cdf, grid))
+def canonical_spatial_scales(coords: np.ndarray, sample_for_h0: int = 100_000, seed: int = 0):
+    """Unit-invariant intrinsic d-D spacing h0, tissue diameter L_omega, and uncapped dyadic ladder l_m = 2^m h0.
 
-
-def exact_mp_subspace(
-    X_mat: np.ndarray, k_max: int = 36, min_rank: int = 8, max_rank: int = 28, seed: int = 0
-):
-    """Marchenko-Pastur bulk-edge signal subspace on column-standardized X (tau_MP = sqrt(N) + sqrt(G))."""
-    N, G = X_mat.shape
-    mu = X_mat.mean(axis=0)
-    sd = np.std(X_mat, axis=0)
-    ok = sd > 1e-8
-    G_ok = int(np.sum(ok))
-    if G_ok < 2:
-        return np.zeros((N, 1), dtype=np.float64), 1
-    Xz = (X_mat[:, ok] - mu[ok][None, :]) / sd[ok][None, :]
-    k = min(k_max, N - 1, G_ok - 1)
-    Uz, sz, _ = randomized_svd(Xz, n_components=k, n_iter=2, random_state=seed)
-    tau_mp = np.sqrt(float(N)) + np.sqrt(float(G_ok))
-    r_exact = int(np.sum(sz > tau_mp))
-    r_use = int(np.clip(r_exact, min(min_rank, k), min(max_rank, k)))
-    Z_st = Uz[:, :r_use] * sz[:r_use][None, :]
-    Z_st /= np.maximum(np.std(Z_st, axis=0, keepdims=True), 1e-8)
-    return Z_st, r_use
-
-
-def sample_local_window(coords: np.ndarray, target_n: int = 36_000, seed: int = 0) -> np.ndarray:
-    """Select 8 stratified local tissue patches in native d-D space centered on actual cells."""
-    N = coords.shape[0]
-    if N <= target_n:
-        return coords
-    rng = np.random.default_rng(seed)
-    n_anchors = 8
-    per_patch = max(1000, target_n // n_anchors)
-    anchors = coords[rng.choice(N, size=n_anchors, replace=False)]
-    idx_parts = []
-    for a in anchors:
-        d2 = np.sum((coords - a[None, :]) ** 2, axis=1)
-        idx_parts.append(np.argpartition(d2, per_patch)[:per_patch])
-    uniq_idx = np.unique(np.concatenate(idx_parts))
-    return coords[uniq_idx]
-
-
-def canonical_spatial_scales(coords: np.ndarray, sample_for_h0: int = 50_000, seed: int = 0):
-    """Unit-invariant intrinsic d-D spacing h0, tissue diameter L_omega, and dyadic ladder l_m = 2^m h0."""
+    Computes exact median 1-NN spacing using full cKDTree queried on min(N, 100_000) uniform cells
+    (eliminating heterogeneous-density patch variance above 200k cells).
+    """
     c = np.asarray(coords, dtype=np.float64)
     N = c.shape[0]
-    if N > 200_000:
-        win = sample_local_window(c, target_n=36_000, seed=seed)
-        d1, _ = cKDTree(win).query(win, k=2, workers=-1)
-    elif N > sample_for_h0:
+    tree = cKDTree(c)
+    if N > sample_for_h0:
         rng = np.random.default_rng(seed)
         sub = c[rng.choice(N, sample_for_h0, replace=False)]
-        d1, _ = cKDTree(c).query(sub, k=2, workers=-1)
+        d1, _ = tree.query(sub, k=2, workers=-1)
     else:
-        d1, _ = cKDTree(c).query(c, k=2, workers=-1)
+        d1, _ = tree.query(c, k=2, workers=-1)
     h0 = max(float(np.median(d1[:, 1])), 1e-8)
     mins = c.min(axis=0)
     maxs = c.max(axis=0)
     L_omega = float(np.linalg.norm(maxs - mins))
+    # Uncapped dyadic octave ladder up to natural tissue diameter L_omega / 4
     max_m = max(2, int(np.floor(np.log2(max(L_omega / (4.0 * h0), 2.0)))))
-    max_m = min(max_m, 7)
     lams = np.array([h0 * (2.0 ** m) for m in range(max_m + 1)], dtype=np.float64)
     return h0, L_omega, lams
 
@@ -143,13 +88,25 @@ def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray, device: str = "cpu"):
     else:
         Wa = np.ones((N, 1), dtype=np.float64)
 
-    use_gpu = (device == "cuda" and N >= 30_000 and _HAS_TORCH and _torch.cuda.is_available())
+    use_gpu = (
+        device == "cuda"
+        and N >= 30_000
+        and _HAS_TORCH
+        and _torch.cuda.is_available()
+        and (N * Wa.shape[1] * 4 <= 1_000_000_000)
+    )
     if use_gpu:
         Wa_t = _torch.from_numpy(np.ascontiguousarray(Wa, dtype=np.float32)).cuda()
-        Y_t = _torch.from_numpy(np.ascontiguousarray(Y2, dtype=np.float32)).cuda()
         G_mat = (Wa_t.T @ Wa_t).to(_torch.float64).cpu().numpy()
-        WtY = (Wa_t.T @ Y_t).to(_torch.float64).cpu().numpy()
-        y_norm2 = _torch.sum(Y_t * Y_t, dim=0).to(_torch.float64).cpu().numpy()
+        c_blk = max(16, min(Y2.shape[1], int(150_000_000 // max(N, 1))))
+        WtY = np.empty((Wa.shape[1], Y2.shape[1]), dtype=np.float64)
+        y_norm2 = np.empty(Y2.shape[1], dtype=np.float64)
+        for j0 in range(0, Y2.shape[1], c_blk):
+            j1 = min(Y2.shape[1], j0 + c_blk)
+            Yb_t = _torch.from_numpy(np.ascontiguousarray(Y2[:, j0:j1], dtype=np.float32)).cuda()
+            WtY[:, j0:j1] = (Wa_t.T @ Yb_t).to(_torch.float64).cpu().numpy()
+            y_norm2[j0:j1] = _torch.sum(Yb_t * Yb_t, dim=0).to(_torch.float64).cpu().numpy()
+            del Yb_t
     else:
         G_mat = Wa.T @ Wa
         WtY = Wa.T @ Y2
@@ -183,8 +140,11 @@ def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray, device: str = "cpu"):
         Beta[:, j] = V @ (VtWtY[:, j] / (s2 + a))
 
     if use_gpu:
-        Y_hat = (Wa_t @ _torch.from_numpy(Beta.astype(np.float32)).cuda()).cpu().numpy().astype(np.float64)
-        del Wa_t, Y_t
+        Y_hat = np.empty_like(Y2, dtype=np.float64)
+        for j0 in range(0, Y2.shape[1], c_blk):
+            j1 = min(Y2.shape[1], j0 + c_blk)
+            Y_hat[:, j0:j1] = (Wa_t @ _torch.from_numpy(Beta[:, j0:j1].astype(np.float32)).cuda()).cpu().numpy().astype(np.float64)
+        del Wa_t
     else:
         Y_hat = Wa @ Beta
     R = Y2 - Y_hat
