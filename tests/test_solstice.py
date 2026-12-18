@@ -951,3 +951,105 @@ def test_v070_streaming_welch_all_tiles_and_lso_bennett_outlier_invariance():
     s2 = find_svgs(dec, sp.csr_matrix(X_out), seed=0).table
     assert int((s1.p_focal_gkf.values[:4] < 0.05).sum()) >= 3
     assert int((s2.p_focal_gkf.values[:4] < 0.05).sum()) >= 3
+
+
+def test_crossfit_spatial_null_gate_controls_highdim_and_preserves_weak_power():
+    """Verify 2-fold cross-fitted null gate blocks G >> N leakage, zero-var M_lift, and multi-sample shift nulls while preserving small-grid and 1 UMI/bin power."""
+    from solstice.domains import _build_subset_g0, _FoldSpatialView
+
+    # 1. Zero-variance M_lift guard & _build_subset_g0 / projection consistency invariants
+    rng = np.random.default_rng(701)
+    coords_z = _jittered_grid(20, 20, 10.0, rng)
+    dec_z = SpatialComplex(coords_z, device="cpu", seed=0)
+    dm_z = DomainModel(seed=0)
+    lam_z, r2_z, has_var_z = dm_z._select_cv_scale(dec_z, np.zeros((len(coords_z), 12), dtype=np.float64))
+    assert has_var_z is False and r2_z == -1.0 and lam_z == 1.25
+
+    fold_A = dm_z._make_cv_split(dec_z)
+    idx_A, idx_B = np.where(fold_A)[0], np.where(~fold_A)[0]
+    G0_B = _build_subset_g0(dec_z, idx_B, idx_A)
+    assert G0_B.shape == (len(idx_B), len(idx_B))
+    assert float(np.max(np.abs(G0_B.diagonal()))) == 0.0
+    rs_B = np.asarray(G0_B.sum(axis=1)).ravel()
+    assert np.all((np.abs(rs_B) < 1e-12) | (np.abs(rs_B - 1.0) < 1e-12))
+
+    X_chk = rng.normal(0.0, 1.0, size=(len(coords_z), 40))
+    dec_B = _FoldSpatialView(dec_z, idx_B, idx_A)
+    mu_B, keep_B, w_B = dm_z._compute_spatial_gene_weights(dec_B, X_chk, row_idx=idx_B)
+    Z_B, V_r_B, z_rms_B, _, sample_mu_B = dm_z._project_weighted_svd(
+        dec_B, X_chk, mu_B, keep_B, w_B, row_idx=idx_B, return_sample_mu=True
+    )
+    Z_B_proj = dm_z._project_rows_linear(X_chk, idx_B, keep_B, w_B, V_r_B, mu_B, z_rms_B, 1, None, sample_mu_B)
+    assert np.allclose(Z_B_proj, Z_B, atol=1e-10)
+
+    # Sparse vs dense cv_pval_ parity
+    X_sp_chk = X_chk.copy()
+    X_sp_chk[X_sp_chk < 0.5] = 0.0
+    md = SOLSTICE(device="cpu", seed=0)
+    ms = SOLSTICE(device="cpu", seed=0)
+    rd = md.fit(X_sp_chk, coords_z, n_domains=None)
+    rs = ms.fit(sp.csr_matrix(X_sp_chk), coords_z, n_domains=None)
+    assert rd.n_domains == rs.n_domains == 1
+    assert abs(md.domain_model_.cv_zstat_ - ms.domain_model_.cv_zstat_) < 1e-12
+    assert abs(md.domain_model_.cv_pval_ - ms.domain_model_.cv_pval_) < 1e-12
+
+    # 2. G >> N correlated sparse spatial null (N=250, G=4000): leaks strongly under full-sample CV, blocked by cross-fit
+    gx, gy = np.meshgrid(np.arange(16) * 10.0, np.arange(16) * 10.0)
+    c250 = np.column_stack([gx.ravel(), gy.ravel()])[:250]
+    for s in range(4):
+        r_s = np.random.default_rng(800 + s)
+        f = r_s.normal(0.0, 1.0, size=(250, 3))
+        L = r_s.normal(0.0, 0.7, size=(3, 4000))
+        X_hd = np.maximum(0.0, f @ L + r_s.normal(0.0, 1.0, size=(250, 4000)))
+        m_hd = SOLSTICE(device="cpu", seed=s)
+        res_hd = m_hd.fit(sp.csr_matrix(X_hd), c250, n_domains=None)
+        assert res_hd.n_domains == 1, f"G>>N null seed={s} hallucinated K={res_hd.n_domains} (p={m_hd.domain_model_.cv_pval_})"
+        assert m_hd.domain_model_.cv_pval_ is not None and m_hd.domain_model_.cv_pval_ >= 0.01
+
+    # 3. Multi-sample donor-shift spatial null: per-sample var_A keeps r2_cv uninflated and K=1
+    c_one = _jittered_grid(14, 14, 10.0, rng)
+    c_ms = np.vstack([c_one, c_one, c_one])
+    s_ms = np.concatenate([[f"d{i}"] * len(c_one) for i in range(3)])
+    X_ms = rng.normal(0.0, 1.0, size=(len(c_ms), 120))
+    X_ms[s_ms == "d1"] += 4.0
+    X_ms[s_ms == "d2"] -= 4.0
+    m_ms = SOLSTICE(device="cpu", seed=0)
+    res_ms = m_ms.fit(X_ms, c_ms, n_domains=None, samples=s_ms)
+    assert res_ms.n_domains == 1 and m_ms.domain_model_.r2_cv <= 0.0
+
+    # 4. Small 10x10 2-domain grid preserves full detection & accuracy across seeds
+    gx10, gy10 = np.meshgrid(np.arange(10) * 10.0, np.arange(10) * 10.0)
+    c10 = np.column_stack([gx10.ravel(), gy10.ravel()])
+    y10 = (c10[:, 0] >= 50.0).astype(int)
+    aris_10 = []
+    for s in range(4):
+        r10 = np.random.default_rng(300 + s)
+        X10 = r10.normal(0.0, 1.0, size=(100, 40))
+        X10[y10 == 1, :8] += 1.2
+        res10 = SOLSTICE(device="cpu", seed=s).fit(X10, c10, n_domains=None)
+        assert res10.n_domains >= 2, f"Small 10x10 grid seed={s} collapsed to K=1"
+        aris_10.append(adjusted_rand_score(y10, res10.domains))
+    assert float(np.mean(aris_10)) > 0.85, f"Low 10x10 ARI: {aris_10}"
+
+    # 5. Ultra-low-UMI 1 UMI/bin 60x60 stripes preserve detection under auto-K
+    gx60, gy60 = np.meshgrid(np.arange(60, dtype=float), np.arange(60, dtype=float))
+    c60 = np.column_stack([gx60.ravel(), gy60.ravel()])
+    y60 = (c60[:, 0] // 15).astype(int)
+    r60 = np.random.default_rng(500)
+    lam60 = np.full((len(c60), 400), 1.0 / 400.0)
+    for k in range(4):
+        lam60[y60 == k, k * 8 : (k + 1) * 8] *= 10.0
+    X60 = sp.csr_matrix(r60.poisson(lam60).astype(np.float64))
+    res60 = SOLSTICE(device="cpu", seed=0).fit(X60, c60, n_domains=None)
+    assert res60.n_domains >= 2, f"1 UMI/bin 60x60 stripes collapsed to K=1"
+    assert adjusted_rand_score(y60, res60.domains) > 0.35
+
+    # 6. Native 3D Delaunay null & signal through cross-fit path
+    xs3, ys3, zs3 = np.meshgrid(np.arange(7) * 10.0, np.arange(7) * 10.0, np.arange(7) * 10.0)
+    c3 = np.column_stack([xs3.ravel(), ys3.ravel(), zs3.ravel()])
+    X3 = rng.normal(0.0, 1.0, size=(len(c3), 60))
+    assert SOLSTICE(device="cpu", seed=0).fit(X3, c3, n_domains=None).n_domains == 1
+    X3_sig = X3.copy()
+    X3_sig[c3[:, 2] >= 35.0, :15] += 2.0
+    r3_sig = SOLSTICE(device="cpu", seed=0).fit(X3_sig, c3, n_domains=None)
+    assert r3_sig.n_domains >= 2 and adjusted_rand_score((c3[:, 2] >= 35.0).astype(int), r3_sig.domains) > 0.85

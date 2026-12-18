@@ -17,10 +17,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
 import scipy.sparse as sp
+from scipy.special import ndtr, ndtri
 from sklearn.mixture import GaussianMixture
 from sklearn.utils.extmath import randomized_svd
 from .canonical import fit_kme_rff_lift, transform_kme_rff
 from .geometry import SpatialComplex
+
+_CV_BASE_LADDER = (0.75, 1.25, 2.0, 3.0, 4.0)
+_CV_MAX_DIMS = 24
+_ROW_CHUNK_ELEMS = 25_000_000
+_NULL_ALPHA = 0.01
 
 try:
     import torch as _torch
@@ -43,14 +49,82 @@ class DomainResult:
     lam_ratio: float
 
 
+def _group_indices_by_sample(sample_codes: np.ndarray, n_samples: int) -> list[np.ndarray]:
+    """Group cell indices per sample in O(N log N) instead of O(S * N)."""
+    if n_samples <= 1:
+        return [np.arange(len(sample_codes), dtype=np.int64)]
+    order = np.argsort(sample_codes, kind="stable")
+    bounds = np.searchsorted(sample_codes[order], np.arange(1, n_samples))
+    return [np.asarray(part, dtype=np.int64) for part in np.split(order, bounds)]
+
+
 def _center_chunk_by_sample(Xb: np.ndarray, dec: SpatialComplex) -> np.ndarray:
     """Center gene columns per sample when dec.n_samples > 1 so donor batch shifts never drive domains."""
     if dec.n_samples <= 1:
         return Xb - Xb.mean(axis=0, keepdims=True)
     Xc = Xb.copy()
     for idx_s in dec.sample_indices:
-        Xc[idx_s] -= Xc[idx_s].mean(axis=0, keepdims=True)
+        if len(idx_s) > 0:
+            Xc[idx_s] -= Xc[idx_s].mean(axis=0, keepdims=True)
     return Xc
+
+
+def _soft_sphere_center_by_sample(M: np.ndarray, sample_slices: list[np.ndarray]) -> np.ndarray:
+    """Apply smooth row-wise bounding y / sqrt(||y||^2 + med^2) per sample so extreme heavy tails stay bounded (||y|| < 1)."""
+    out = np.empty_like(M, dtype=np.float64)
+    for ix in sample_slices:
+        if len(ix) == 0:
+            continue
+        Ms = M[ix]
+        n2 = np.sum(Ms * Ms, axis=1, keepdims=True)
+        med2 = float(np.median(n2))
+        if med2 > 1e-24:
+            bs = Ms / np.sqrt(n2 + med2)
+            bs -= bs.mean(axis=0, keepdims=True)
+            out[ix] = bs
+        else:
+            out[ix] = Ms
+    return out
+
+
+def _build_subset_g0(dec: SpatialComplex, idx_B: np.ndarray, idx_A: np.ndarray) -> sp.csr_matrix:
+    """Build row-stochastic spatial adjacency strictly on idx_B, bridging isolated B nodes via 2-hop B->A->B."""
+    W_BB = dec.G0[idx_B][:, idx_B].tocsr()
+    rs = np.asarray(W_BB.sum(axis=1)).ravel()
+    iso = np.where(rs <= 1e-12)[0]
+    if len(iso) > 0 and len(idx_A) > 0:
+        G_iA = dec.G0[idx_B[iso]][:, idx_A].tocsr()
+        mid = np.unique(G_iA.indices)
+        if len(mid) > 0:
+            W_iso = (G_iA[:, mid] @ dec.G0[idx_A[mid]][:, idx_B]).tocoo()
+            keep_e = W_iso.col != iso[W_iso.row]
+            if np.any(keep_e):
+                patch = sp.csr_matrix(
+                    (W_iso.data[keep_e], (iso[W_iso.row[keep_e]], W_iso.col[keep_e])),
+                    shape=W_BB.shape,
+                    dtype=np.float64,
+                )
+                W_BB = (W_BB + patch).tocsr()
+                rs = np.asarray(W_BB.sum(axis=1)).ravel()
+    inv_rs = np.where(rs > 1e-12, 1.0 / np.maximum(rs, 1e-12), 0.0)
+    return (sp.diags(inv_rs) @ W_BB).tocsr()
+
+
+class _FoldSpatialView:
+    """Minimal SpatialComplex view restricted to a training fold so cross-fitted gene weights/SVD never see held-out cells."""
+
+    def __init__(self, dec: SpatialComplex, idx_B: np.ndarray, idx_A: np.ndarray):
+        self.N = len(idx_B)
+        self.G0 = _build_subset_g0(dec, idx_B, idx_A)
+        self.device = dec.device
+        self.n_samples = dec.n_samples
+        if dec.n_samples <= 1:
+            self.sample_codes = np.zeros(self.N, dtype=np.int64)
+            self.sample_indices = [np.arange(self.N, dtype=np.int64)]
+        else:
+            sc = dec.sample_codes[idx_B]
+            self.sample_codes = sc
+            self.sample_indices = _group_indices_by_sample(sc, dec.n_samples)
 
 
 class _FullCellTiedGMM:
@@ -175,16 +249,24 @@ class DomainModel:
         self.seed = seed
         self.fitted = False
 
-    def _compute_spatial_gene_weights(self, dec: SpatialComplex, X: np.ndarray | sp.spmatrix):
+    def _compute_spatial_gene_weights(
+        self,
+        dec: SpatialComplex,
+        X: np.ndarray | sp.spmatrix,
+        row_idx: np.ndarray | None = None,
+        X_csc: sp.csc_matrix | None = None,
+    ):
         """Column-chunked (<1 GB) exact analytic 1-hop + 2-hop N-invariant EB spatial gene weighting."""
-        N, G = X.shape
+        N = dec.N if row_idx is not None else X.shape[0]
+        G = X.shape[1]
         if G < 2:
             raise ValueError(f"SOLSTICE requires at least 2 genes, got G={G}.")
 
         # Column-chunked moment computation eliminates 7-11x sparse G0@G0X fill-in OOM at 1M-5M x 5k-18k!
-        chunk_g = max(32, min(1024, int(2.5e7 // max(N, 1))))
+        chunk_g = max(32, min(1024, int(_ROW_CHUNK_ELEMS // max(N, 1))))
         is_sp = sp.issparse(X)
-        X_csc = X.tocsc() if is_sp else None
+        if is_sp and X_csc is None:
+            X_csc = X.tocsc()
 
         mu = np.zeros(G, dtype=np.float64)
         var_g = np.zeros(G, dtype=np.float64)
@@ -194,11 +276,12 @@ class DomainModel:
         for g0 in range(0, G, chunk_g):
             g1 = min(G, g0 + chunk_g)
             if is_sp:
-                Xb = X_csc[:, g0:g1].toarray().astype(np.float64)
+                col_blk = X_csc[:, g0:g1]
+                Xb = (col_blk[row_idx] if row_idx is not None else col_blk).toarray().astype(np.float64)
                 if not np.all(np.isfinite(Xb)):
                     raise ValueError("Sparse expression matrix X contains NaN or Inf values.")
             else:
-                Xb = np.asarray(X[:, g0:g1], dtype=np.float64)
+                Xb = np.asarray(X[row_idx, g0:g1] if row_idx is not None else X[:, g0:g1], dtype=np.float64)
                 if not np.all(np.isfinite(Xb)):
                     raise ValueError("Expression matrix X contains NaN or Inf values.")
             mu_b = Xb.mean(axis=0)
@@ -259,24 +342,57 @@ class DomainModel:
         return mu, keep_sp, w_g
 
     def _project_weighted_svd(
-        self, dec: SpatialComplex, X: np.ndarray | sp.spmatrix, mu: np.ndarray, keep_sp: np.ndarray, w_g: np.ndarray
+        self,
+        dec: SpatialComplex,
+        X: np.ndarray | sp.spmatrix,
+        mu: np.ndarray,
+        keep_sp: np.ndarray,
+        w_g: np.ndarray,
+        row_idx: np.ndarray | None = None,
+        X_csc: sp.csc_matrix | None = None,
+        X_csr: sp.csr_matrix | None = None,
+        return_sample_mu: bool = False,
     ):
-        N = X.shape[0]
+        N = len(row_idx) if row_idx is not None else X.shape[0]
+        G = X.shape[1]
         G_sp = int(np.sum(keep_sp))
         k_p = min(32, N - 1, G_sp - 1)
         if k_p < 1:
             raise ValueError(f"Insufficient rank for SVD: N={N}, active genes={G_sp}.")
         mu_k = mu[keep_sp]
         w_k = w_g[keep_sp]
+        is_sp = sp.issparse(X)
 
         # Precompute per-sample means if multi-sample so matrix-free SVD is also sample-centered!
         sample_mu_k = None
         if dec.n_samples > 1:
             sample_mu_k = np.zeros((dec.n_samples, G_sp), dtype=np.float64)
-            is_sp_m = sp.issparse(X)
-            Xk_tmp = X.tocsc()[:, keep_sp].tocsr() if is_sp_m else np.asarray(X)[:, keep_sp]
-            for s_i, idx_s in enumerate(dec.sample_indices):
-                sample_mu_k[s_i] = np.asarray(Xk_tmp[idx_s].mean(axis=0)).ravel()
+            if is_sp:
+                if row_idx is None:
+                    Xk_tmp = (X_csc if X_csc is not None else X.tocsc())[:, keep_sp].tocsr()
+                    for s_i, idx_s in enumerate(dec.sample_indices):
+                        if len(idx_s) > 0:
+                            sample_mu_k[s_i] = np.asarray(Xk_tmp[idx_s].mean(axis=0), dtype=np.float64).ravel()
+                else:
+                    X_r = X_csr if X_csr is not None else X.tocsr()
+                    for s_i, idx_s in enumerate(dec.sample_indices):
+                        if len(idx_s) > 0:
+                            sample_mu_k[s_i] = np.asarray(X_r[row_idx[idx_s]].mean(axis=0), dtype=np.float64).ravel()[keep_sp]
+            else:
+                if row_idx is None:
+                    Xk_tmp = np.asarray(X)[:, keep_sp]
+                    for s_i, idx_s in enumerate(dec.sample_indices):
+                        if len(idx_s) > 0:
+                            sample_mu_k[s_i] = np.asarray(Xk_tmp[idx_s].mean(axis=0), dtype=np.float64).ravel()
+                else:
+                    r_chunk_m = max(1, int(_ROW_CHUNK_ELEMS // max(G, 1)))
+                    for s_i, idx_s in enumerate(dec.sample_indices):
+                        if len(idx_s) > 0:
+                            acc_s = np.zeros(G_sp, dtype=np.float64)
+                            rows_s = row_idx[idx_s]
+                            for i0 in range(0, len(rows_s), r_chunk_m):
+                                acc_s += np.asarray(X[rows_s[i0 : i0 + r_chunk_m]], dtype=np.float64)[:, keep_sp].sum(axis=0)
+                            sample_mu_k[s_i] = acc_s / float(len(rows_s))
 
         def _subtract_sample_means_proj(M_in: np.ndarray, Vw: np.ndarray) -> np.ndarray:
             if sample_mu_k is None:
@@ -289,16 +405,18 @@ class DomainModel:
                 return np.outer(mu_k, U_mat.sum(axis=0))
             out = np.zeros((G_sp, U_mat.shape[1]), dtype=np.float64)
             for s_i, idx_s in enumerate(dec.sample_indices):
-                out += np.outer(sample_mu_k[s_i], U_mat[idx_s].sum(axis=0))
+                if len(idx_s) > 0:
+                    out += np.outer(sample_mu_k[s_i], U_mat[idx_s].sum(axis=0))
             return out
 
-        if sp.issparse(X):
-            Xk = X.tocsc()[:, keep_sp]
-            if N * G_sp <= 1.2e8:
-                Xd_k = Xk.toarray().astype(np.float64)
+        if is_sp:
+            if X.shape[0] * G_sp <= 1.2e8:
+                Xk = (X_csc if X_csc is not None else X.tocsc())[:, keep_sp]
+                Xd_k = (Xk[row_idx] if row_idx is not None else Xk).toarray().astype(np.float64)
                 Xw = _center_chunk_by_sample(Xd_k, dec) * w_k[None, :]
                 U_s, s_s, Vt_s = randomized_svd(Xw, n_components=k_p, n_iter=3, random_state=self.seed)
-            else:
+            elif row_idx is None:
+                Xk = (X_csc if X_csc is not None else X.tocsc())[:, keep_sp]
                 Xk_csr = Xk.tocsr()
                 rng_svd = np.random.default_rng(self.seed)
                 q_dim = min(k_p + 10, N - 1, G_sp)
@@ -317,6 +435,37 @@ class DomainModel:
                 U_s = (Q @ Ub[:, :k_p]).astype(np.float64)
                 s_s = s_b[:k_p].astype(np.float64)
                 Vt_s = Vt_b[:k_p, :].astype(np.float64)
+            else:
+                # Row-chunked matrix-free sparse HMT SVD on row_idx: never copies 0.5*X at N=1M-5M!
+                X_r = X_csr if X_csr is not None else X.tocsr()
+                rng_svd = np.random.default_rng(self.seed)
+                q_dim = min(k_p + 10, N - 1, G_sp)
+                r_chunk = max(1, int(_ROW_CHUNK_ELEMS // max(G, 1)))
+                def matmat_sub(V_mat):
+                    Vw = V_mat * w_k[:, None]
+                    WV_full = np.zeros((G, V_mat.shape[1]), dtype=np.float64)
+                    WV_full[keep_sp] = Vw
+                    out = np.empty((N, V_mat.shape[1]), dtype=np.float64)
+                    for i0 in range(0, N, r_chunk):
+                        i1 = min(N, i0 + r_chunk)
+                        out[i0:i1] = np.asarray(X_r[row_idx[i0:i1]] @ WV_full, dtype=np.float64)
+                    return _subtract_sample_means_proj(out, Vw)
+                def rmatmat_sub(U_mat):
+                    acc = np.zeros((G, U_mat.shape[1]), dtype=np.float64)
+                    for i0 in range(0, N, r_chunk):
+                        i1 = min(N, i0 + r_chunk)
+                        acc += np.asarray(X_r[row_idx[i0:i1]].T @ U_mat[i0:i1], dtype=np.float64)
+                    return (acc[keep_sp] - _rmatmat_sample_means(U_mat)) * w_k[:, None]
+                Omega = rng_svd.normal(0.0, 1.0, size=(G_sp, q_dim))
+                Q, _ = np.linalg.qr(matmat_sub(Omega), mode="reduced")
+                for _ in range(3):
+                    Qz, _ = np.linalg.qr(rmatmat_sub(Q), mode="reduced")
+                    Q, _ = np.linalg.qr(matmat_sub(Qz), mode="reduced")
+                B_mat = rmatmat_sub(Q).T
+                Ub, s_b, Vt_b = np.linalg.svd(B_mat, full_matrices=False)
+                U_s = (Q @ Ub[:, :k_p]).astype(np.float64)
+                s_s = s_b[:k_p].astype(np.float64)
+                Vt_s = Vt_b[:k_p, :].astype(np.float64)
         else:
             # Explicit 2 GB VRAM guard prevents GPU OOM on 5M x 5k dense arrays!
             use_gpu_svd = (
@@ -327,8 +476,8 @@ class DomainModel:
                 and dec.n_samples == 1
                 and (N * G_sp * 4 <= 2_000_000_000)
             )
-            Xk = np.asarray(X, dtype=np.float32 if use_gpu_svd else np.float64)[:, keep_sp]
             if use_gpu_svd:
+                Xk = np.asarray(X[row_idx] if row_idx is not None else X, dtype=np.float32)[:, keep_sp]
                 Xt = _torch.from_numpy(np.ascontiguousarray(Xk)).cuda()
                 Xt.sub_(_torch.from_numpy(mu_k.astype(np.float32)).cuda())
                 Xt.mul_(_torch.from_numpy(w_k.astype(np.float32)).cuda())
@@ -349,27 +498,32 @@ class DomainModel:
                     Vt_s = V_t[:, :k_p].T.cpu().numpy().astype(np.float64)
                 del Xt
                 _torch.cuda.empty_cache()
-            elif N * G_sp <= 1.2e8:
-                Xw = _center_chunk_by_sample(Xk.astype(np.float64), dec) * w_k[None, :]
+            elif X.shape[0] * G_sp <= 1.2e8:
+                Xk = np.asarray(X[row_idx][:, keep_sp] if row_idx is not None else X[:, keep_sp], dtype=np.float64)
+                Xw = _center_chunk_by_sample(Xk, dec) * w_k[None, :]
                 U_s, s_s, Vt_s = randomized_svd(Xw, n_components=k_p, n_iter=3, random_state=self.seed)
             else:
-                # Matrix-free chunked HMT SVD for huge dense matrices (e.g. 5M x 5k without GPU OOM)
+                # Matrix-free chunked HMT SVD for huge dense matrices (never copies 0.5*X when row_idx is set)
                 rng_svd = np.random.default_rng(self.seed)
                 q_dim = min(k_p + 10, N - 1, G_sp)
-                r_chunk = max(10_000, int(2.5e7 // max(G_sp, 1)))
+                r_chunk = max(1, int(_ROW_CHUNK_ELEMS // max(G, 1)))
                 def matmat_d(V_mat):
                     Vw = V_mat * w_k[:, None]
+                    WV_full = np.zeros((G, V_mat.shape[1]), dtype=np.float64)
+                    WV_full[keep_sp] = Vw
                     out = np.empty((N, V_mat.shape[1]), dtype=np.float64)
                     for i0 in range(0, N, r_chunk):
                         i1 = min(N, i0 + r_chunk)
-                        out[i0:i1] = np.asarray(Xk[i0:i1], dtype=np.float64) @ Vw
+                        rows = row_idx[i0:i1] if row_idx is not None else slice(i0, i1)
+                        out[i0:i1] = np.asarray(X[rows], dtype=np.float64) @ WV_full
                     return _subtract_sample_means_proj(out, Vw)
                 def rmatmat_d(U_mat):
-                    acc = np.zeros((G_sp, U_mat.shape[1]), dtype=np.float64)
+                    acc = np.zeros((G, U_mat.shape[1]), dtype=np.float64)
                     for i0 in range(0, N, r_chunk):
                         i1 = min(N, i0 + r_chunk)
-                        acc += np.asarray(Xk[i0:i1], dtype=np.float64).T @ U_mat[i0:i1]
-                    return (acc - _rmatmat_sample_means(U_mat)) * w_k[:, None]
+                        rows = row_idx[i0:i1] if row_idx is not None else slice(i0, i1)
+                        acc += np.asarray(X[rows], dtype=np.float64).T @ U_mat[i0:i1]
+                    return (acc[keep_sp] - _rmatmat_sample_means(U_mat)) * w_k[:, None]
                 Omega = rng_svd.normal(0.0, 1.0, size=(G_sp, q_dim))
                 Q, _ = np.linalg.qr(matmat_d(Omega), mode="reduced")
                 for _ in range(3):
@@ -382,56 +536,292 @@ class DomainModel:
                 Vt_s = Vt_b[:k_p, :].astype(np.float64)
 
         cum = np.cumsum(s_s ** 2) / (np.sum(s_s ** 2) + 1e-12)
-        r_use = int(np.clip(np.searchsorted(cum, 0.90) + 1, min(6, k_p), min(24, k_p)))
+        r_use = int(np.clip(np.searchsorted(cum, 0.90) + 1, min(6, k_p), min(_CV_MAX_DIMS, k_p)))
         V_r = Vt_s[:r_use].T
-        if sp.issparse(X):
+        if is_sp and row_idx is None:
             WV = w_k[:, None] * V_r
-            Z_lin = _subtract_sample_means_proj(np.asarray(Xk @ WV, dtype=np.float64), WV)
+            Xk_proj = (X_csc if X_csc is not None else X.tocsc())[:, keep_sp]
+            Z_lin = _subtract_sample_means_proj(np.asarray(Xk_proj @ WV, dtype=np.float64), WV)
         else:
             Z_lin = U_s[:, :r_use] * s_s[:r_use][None, :]
         z_rms = float(np.sqrt(np.mean(np.sum(Z_lin ** 2, axis=1)))) + 1e-12
         Z_lin /= z_rms
+        if return_sample_mu:
+            return Z_lin, V_r, z_rms, r_use, sample_mu_k
         return Z_lin, V_r, z_rms, r_use
 
-    def _select_cv_scale(self, dec: SpatialComplex, M_lift: np.ndarray):
-        """Self-stopping uncapped dyadic OOF spatial CV scale selection returning (best_lam_ratio, best_r2_cv)."""
-        N = dec.N
+    def _make_cv_split(self, dec: SpatialComplex) -> np.ndarray:
+        """Deterministic 50/50 CV split (matches single-sample main RNG; stratified per sample for multi-sample)."""
         rng = np.random.default_rng(self.seed + 202)
-        fold_A = (rng.random(N) < 0.5)
-        mB = (~fold_A).astype(np.float64)[:, None]
-        M_cv = M_lift[:, : min(24, M_lift.shape[1])]
-        M_A = M_cv[fold_A]
-        var_A = float(np.sum((M_A - M_A.mean(axis=0, keepdims=True)) ** 2)) + 1e-12
-        cv_tol = 5e-4 if N > 500_000 else 1e-4
+        if dec.n_samples <= 1:
+            fold_A = rng.random(dec.N) < 0.5
+            if int(np.sum(fold_A)) >= 2 and int(np.sum(~fold_A)) >= 2:
+                return fold_A
+        fold_A = np.zeros(dec.N, dtype=bool)
+        for idx_s in dec.sample_indices:
+            n_s = len(idx_s)
+            if n_s >= 2:
+                perm = rng.permutation(n_s)
+                fold_A[idx_s[perm[: n_s // 2]]] = True
+        return fold_A
 
-        def _eval_mult(mult: float) -> float:
-            lam = mult * dec.h0
-            uB = dec.solve_resolvent(M_cv * mB, lam, tol=cv_tol)
-            wB = np.maximum(dec.solve_resolvent(mB, lam, tol=cv_tol), 1e-8)
-            pred_A = uB[fold_A] / wB[fold_A]
-            return 1.0 - float(np.sum((M_A - pred_A) ** 2)) / var_A
+    @staticmethod
+    def _run_cv_ladder(dec: SpatialComplex, eval_fn, early_stop_z: float | None = None):
+        """Shared self-stopping uncapped dyadic CV ladder returning (best_lam, best_r2, max_z, n_max)."""
+        max_mult = max(_CV_BASE_LADDER[-1], dec.L_omega / (4.0 * max(dec.h0, 1e-8)))
+        n_dyadic = max(0, int(np.floor(np.log2(max(max_mult / _CV_BASE_LADDER[-1], 1.0)))))
+        n_max = len(_CV_BASE_LADDER) + n_dyadic
 
-        base_ladder = [0.75, 1.25, 2.0, 3.0, 4.0]
-        best_lam, best_r2 = 1.25, -np.inf
-        for mult in base_ladder:
-            r2 = _eval_mult(mult)
+        best_lam, best_r2, max_z = 1.25, -np.inf, -np.inf
+        for mult in _CV_BASE_LADDER:
+            r2, z = eval_fn(mult)
             if r2 > best_r2:
-                best_r2 = r2
-                best_lam = mult
+                best_r2, best_lam = r2, mult
+            if z > max_z:
+                max_z = z
+            if early_stop_z is not None and max_z > early_stop_z:
+                return float(best_lam), float(best_r2), float(max_z), int(n_max)
 
-        # Self-stopping dyadic continuation when optimum hits the top rung (e.g. low-UMI sub-cellular bins!)
-        max_mult = max(4.0, dec.L_omega / (4.0 * max(dec.h0, 1e-8)))
-        if best_lam == base_ladder[-1]:
-            mult = 8.0
+        if best_lam == _CV_BASE_LADDER[-1]:
+            mult = 2.0 * _CV_BASE_LADDER[-1]
             while mult <= max_mult:
-                r2 = _eval_mult(mult)
+                r2, z = eval_fn(mult)
+                if z > max_z:
+                    max_z = z
+                if early_stop_z is not None and max_z > early_stop_z:
+                    return float(best_lam), float(best_r2), float(max_z), int(n_max)
                 if r2 > best_r2 + 1e-5:
-                    best_r2 = r2
-                    best_lam = mult
+                    best_r2, best_lam = r2, mult
                     mult *= 2.0
                 else:
                     break
-        return float(best_lam), float(best_r2)
+        return float(best_lam), float(best_r2), float(max_z), int(n_max)
+
+    @staticmethod
+    def _project_rows_linear(
+        X: np.ndarray | sp.spmatrix,
+        row_idx: np.ndarray,
+        keep_sp: np.ndarray,
+        w_g: np.ndarray,
+        V_r: np.ndarray,
+        mu: np.ndarray,
+        z_rms: float,
+        n_samples: int,
+        sample_codes_rows: np.ndarray | None,
+        sample_mu_k: np.ndarray | None,
+        X_csr: sp.csr_matrix | None = None,
+    ) -> np.ndarray:
+        """Chunked linear SVD projection on row_idx with zero full-matrix row copy."""
+        n_rows = len(row_idx)
+        G = X.shape[1]
+        r_dim = V_r.shape[1]
+        WV_k = w_g[keep_sp, None] * V_r
+        WV_full = np.zeros((G, r_dim), dtype=np.float64)
+        WV_full[keep_sp] = WV_k
+        r_chunk = max(1, int(_ROW_CHUNK_ELEMS // max(G, 1)))
+        is_sp = sp.issparse(X)
+        X_r = (X_csr if X_csr is not None else X.tocsr()) if is_sp else None
+        proj = np.empty((n_rows, r_dim), dtype=np.float64)
+        for i0 in range(0, n_rows, r_chunk):
+            i1 = min(n_rows, i0 + r_chunk)
+            rows = row_idx[i0:i1]
+            blk = X_r[rows] if is_sp else np.asarray(X[rows], dtype=np.float64)
+            proj[i0:i1] = np.asarray(blk @ WV_full, dtype=np.float64)
+        if n_samples <= 1 or sample_mu_k is None or sample_codes_rows is None:
+            return (proj - (mu[keep_sp] @ WV_k)[None, :]) / z_rms
+        shifts = sample_mu_k @ WV_k
+        return (proj - shifts[sample_codes_rows]) / z_rms
+
+    def _select_cv_scale(self, dec: SpatialComplex, M_lift: np.ndarray, fold_A: np.ndarray | None = None):
+        """Self-stopping uncapped dyadic OOF spatial CV scale selection returning (best_lam_ratio, best_r2_cv, has_var)."""
+        N = dec.N
+        if fold_A is None:
+            fold_A = self._make_cv_split(dec)
+        idx_A = np.where(fold_A)[0]
+        idx_B = np.where(~fold_A)[0]
+        n_A = len(idx_A)
+        d_cv = min(_CV_MAX_DIMS, M_lift.shape[1])
+        M_A = M_lift[idx_A, :d_cv]
+        if dec.n_samples <= 1:
+            Y_A = M_A - M_A.mean(axis=0, keepdims=True)
+        else:
+            sample_slices_A = _group_indices_by_sample(dec.sample_codes[idx_A], dec.n_samples)
+            Y_A = M_A.copy()
+            for ix_sa in sample_slices_A:
+                if len(ix_sa) > 0:
+                    Y_A[ix_sa] -= Y_A[ix_sa].mean(axis=0, keepdims=True)
+        var_A = float(np.sum(Y_A ** 2))
+        if n_A == 0 or (not np.isfinite(var_A)) or var_A <= 1e-12 * max(n_A, 1) * max(d_cv, 1):
+            return 1.25, -1.0, False
+        cv_tol = 5e-4 if N > 500_000 else 1e-4
+
+        # Combine uB and wB into a single resolvent RHS with zeroed fold_A rows (no M_cv * mB temporary!)
+        M_in = np.zeros((N, d_cv + 1), dtype=np.float64)
+        M_in[idx_B, :d_cv] = M_lift[idx_B, :d_cv]
+        M_in[idx_B, d_cv] = 1.0
+
+        def _eval_mult(mult: float) -> tuple[float, float]:
+            sol = dec.solve_resolvent(M_in, mult * dec.h0, tol=cv_tol)
+            pred_A = sol[idx_A, :d_cv] / np.maximum(sol[idx_A, d_cv : d_cv + 1], 1e-8)
+            r2 = 1.0 - float(np.sum((M_A - pred_A) ** 2)) / var_A
+            return r2, -np.inf
+
+        best_lam, best_r2, _, _ = self._run_cv_ladder(dec, _eval_mult)
+        return float(best_lam), float(best_r2), True
+
+    def _eval_crossfit_null_fold(
+        self,
+        dec: SpatialComplex,
+        X: np.ndarray | sp.spmatrix,
+        fold_A: np.ndarray,
+        seed_offset: int = 0,
+        X_csc: sp.csc_matrix | None = None,
+        X_csr: sp.csr_matrix | None = None,
+        early_stop_p: float | None = None,
+    ) -> tuple[float, float]:
+        """Fit spatial gene weights, weighted SVD, and RFF lift strictly on fold_B, then compute soft-sphere exact permutation Z on fold_A."""
+        N = dec.N
+        idx_A = np.where(fold_A)[0]
+        idx_B = np.where(~fold_A)[0]
+        n_A = len(idx_A)
+        if n_A < 2 or len(idx_B) < 2:
+            return 0.0, 1.0
+
+        dec_B = _FoldSpatialView(dec, idx_B, idx_A)
+        if dec_B.G0.nnz == 0:
+            return 0.0, 1.0
+
+        try:
+            mu_B, keep_B, w_B = self._compute_spatial_gene_weights(dec_B, X, row_idx=idx_B, X_csc=X_csc)
+            Z_B, V_r_B, z_rms_B, _, sample_mu_B = self._project_weighted_svd(
+                dec_B, X, mu_B, keep_B, w_B, row_idx=idx_B, X_csc=X_csc, X_csr=X_csr, return_sample_mu=True
+            )
+        except ValueError:
+            return 0.0, 1.0
+
+        if float(np.sum(Z_B ** 2)) <= 1e-12 * max(len(idx_B), 1) * max(Z_B.shape[1], 1):
+            return 0.0, 1.0
+
+        r_B = Z_B.shape[1]
+        n_phi = max(0, _CV_MAX_DIMS - r_B)
+        Z_A = self._project_rows_linear(
+            X,
+            idx_A,
+            keep_B,
+            w_B,
+            V_r_B,
+            mu_B,
+            z_rms_B,
+            dec.n_samples,
+            dec.sample_codes[idx_A] if dec.n_samples > 1 else None,
+            sample_mu_B,
+            X_csr=X_csr,
+        )
+
+        if n_phi > 0:
+            g0Z_B = dec_B.G0 @ Z_B
+            lag1_B = float(np.sum(Z_B * g0Z_B) / max(np.sum(Z_B ** 2), 1e-12))
+            kme_w_B = float(max(0.0, 1.0 - lag1_B) ** 2)
+            rff_B = fit_kme_rff_lift(Z_B, seed=self.seed + seed_offset)
+            phi_B = rff_B["phi"]
+            phi_mean_B = phi_B.mean(axis=0)
+            # Compute phi_rms without allocating a full-width centered copy
+            phi_rms_B = float(np.sqrt(max(float(np.mean(np.sum(phi_B ** 2, axis=1))) - float(np.sum(phi_mean_B ** 2)), 0.0))) + 1e-12
+            phi_A = transform_kme_rff(Z_A, rff_B)
+            MB_cv = np.hstack([Z_B, kme_w_B * (phi_B[:, :n_phi] - phi_mean_B[:n_phi]) / phi_rms_B])
+            MA_cv = np.hstack([Z_A, kme_w_B * (phi_A[:, :n_phi] - phi_mean_B[:n_phi]) / phi_rms_B])
+        else:
+            MB_cv = Z_B[:, :_CV_MAX_DIMS]
+            MA_cv = Z_A[:, :_CV_MAX_DIMS]
+
+        d_cv = MB_cv.shape[1]
+        if dec.n_samples <= 1:
+            sample_slices_A = [np.arange(n_A, dtype=np.int64)]
+            Y_raw = MA_cv - MA_cv.mean(axis=0, keepdims=True)
+        else:
+            sample_slices_A = _group_indices_by_sample(dec.sample_codes[idx_A], dec.n_samples)
+            Y_raw = MA_cv.copy()
+            for ix_sa in sample_slices_A:
+                if len(ix_sa) > 0:
+                    Y_raw[ix_sa] -= Y_raw[ix_sa].mean(axis=0, keepdims=True)
+
+        var_A = float(np.sum(Y_raw ** 2))
+        if (not np.isfinite(var_A)) or var_A <= 1e-12 * max(n_A, 1) * max(d_cv, 1):
+            return 0.0, 1.0
+
+        # Smooth row-wise soft-sphere bounding preserves exact row exchangeability while preventing heavy-tail CLT breakdown
+        Y_A = _soft_sphere_center_by_sample(Y_raw, sample_slices_A)
+        CY_list = []
+        for ix_sa in sample_slices_A:
+            if len(ix_sa) >= 2:
+                Ys = Y_A[ix_sa]
+                CY_list.append((ix_sa, Ys.T @ Ys))
+        if not CY_list:
+            return 0.0, 1.0
+
+        # Zeroed fold_A rows + denominator mask combined into one resolvent solve per rung
+        M_in = np.zeros((N, d_cv + 1), dtype=np.float64)
+        M_in[idx_B, :d_cv] = MB_cv
+        M_in[idx_B, d_cv] = 1.0
+        cv_tol = 5e-4 if N > 500_000 else 1e-4
+
+        def _eval_rung(mult: float) -> tuple[float, float]:
+            sol = dec.solve_resolvent(M_in, mult * dec.h0, tol=cv_tol)
+            pred_A = sol[idx_A, :d_cv] / np.maximum(sol[idx_A, d_cv : d_cv + 1], 1e-8)
+            r2 = 1.0 - float(np.sum((MA_cv - pred_A) ** 2)) / var_A
+
+            if dec.n_samples <= 1:
+                P_raw = pred_A - pred_A.mean(axis=0, keepdims=True)
+            else:
+                P_raw = pred_A.copy()
+                for ix_sa in sample_slices_A:
+                    if len(ix_sa) > 0:
+                        P_raw[ix_sa] -= P_raw[ix_sa].mean(axis=0, keepdims=True)
+
+            P_A = _soft_sphere_center_by_sample(P_raw, sample_slices_A)
+            # Exact finite-sample permutation mean (0) & variance tr((Y^T Y)(P^T P)) / (n_s - 1) per sample
+            T_stat = float(np.sum(Y_A * P_A))
+            V_pi = 0.0
+            for ix_sa, CY in CY_list:
+                Ps = P_A[ix_sa]
+                V_pi += float(np.sum(CY * (Ps.T @ Ps))) / float(len(ix_sa) - 1)
+            z = T_stat / float(np.sqrt(V_pi)) if V_pi > 1e-24 else 0.0
+            return r2, z
+
+        early_stop_z = None
+        if early_stop_p is not None:
+            max_mult = max(_CV_BASE_LADDER[-1], dec.L_omega / (4.0 * max(dec.h0, 1e-8)))
+            n_max_pre = len(_CV_BASE_LADDER) + max(0, int(np.floor(np.log2(max(max_mult / _CV_BASE_LADDER[-1], 1.0)))))
+            # Exact threshold where n_max * ndtr(-z) < early_stop_p (monotone -> identical K>1 decision, skips remaining rungs)
+            p_rung = early_stop_p / float(max(n_max_pre, 1))
+            if 0.0 < p_rung < 0.5:
+                early_stop_z = float(-ndtri(p_rung))
+
+        _, _, max_z, n_max = self._run_cv_ladder(dec, _eval_rung, early_stop_z=early_stop_z)
+        if not np.isfinite(max_z):
+            return 0.0, 1.0
+        p_fold = min(1.0, float(n_max) * float(ndtr(-max_z)))
+        return float(max_z), float(p_fold)
+
+    def _test_spatial_null_crossfit(
+        self,
+        dec: SpatialComplex,
+        X: np.ndarray | sp.spmatrix,
+        fold_A: np.ndarray,
+        alpha: float = _NULL_ALPHA,
+        X_csc: sp.csc_matrix | None = None,
+        X_csr: sp.csr_matrix | None = None,
+    ) -> tuple[float, float]:
+        """Symmetric 2-fold cross-fitted spatial null test; early-exits once 2*p_fold < alpha (identical K>1 decision, returning the triggering z and 2*p_fold)."""
+        z1, p1 = self._eval_crossfit_null_fold(
+            dec, X, fold_A, seed_offset=0, X_csc=X_csc, X_csr=X_csr, early_stop_p=0.5 * alpha
+        )
+        if 2.0 * p1 < alpha:
+            return float(z1), float(min(1.0, 2.0 * p1))
+        z2, p2 = self._eval_crossfit_null_fold(
+            dec, X, ~fold_A, seed_offset=1, X_csc=X_csc, X_csr=X_csr, early_stop_p=0.5 * alpha
+        )
+        return float(max(z1, z2)), float(min(1.0, 2.0 * min(p1, p2)))
 
     def _spherical_charbonnier_at(self, dec: SpatialComplex, M_lift: np.ndarray, lam_star: float):
         U_h1 = dec.solve_resolvent(M_lift, lam=lam_star)
@@ -506,8 +896,11 @@ class DomainModel:
 
     def fit(self, dec: SpatialComplex, X: np.ndarray | sp.spmatrix, n_domains: int | None = None) -> DomainResult:
         N = dec.N
-        mu, keep_sp, w_g = self._compute_spatial_gene_weights(dec, X)
-        Z_lin, V_r, z_rms, r_use = self._project_weighted_svd(dec, X, mu, keep_sp, w_g)
+        is_sp = sp.issparse(X)
+        X_csc = X.tocsc() if is_sp else None
+        X_csr = X.tocsr() if (is_sp and n_domains is None) else None
+        mu, keep_sp, w_g = self._compute_spatial_gene_weights(dec, X, X_csc=X_csc)
+        Z_lin, V_r, z_rms, r_use = self._project_weighted_svd(dec, X, mu, keep_sp, w_g, X_csc=X_csc)
 
         g0Z = dec.G0 @ Z_lin
         lag1_Z = float(np.sum(Z_lin * g0Z) / max(np.sum(Z_lin ** 2), 1e-12))
@@ -521,7 +914,8 @@ class DomainModel:
         phi_n = phi_c / phi_rms
 
         M_lift = np.hstack([Z_lin, kme_w * phi_n])
-        lam_ratio, best_r2_cv = self._select_cv_scale(dec, M_lift)
+        fold_A = self._make_cv_split(dec)
+        lam_ratio, best_r2_cv, has_cv_var = self._select_cv_scale(dec, M_lift, fold_A=fold_A)
         lam_star = lam_ratio * dec.h0
         U_at, U_h1, v_edge = self._spherical_charbonnier_at(dec, M_lift, lam_star)
 
@@ -553,14 +947,24 @@ class DomainModel:
         tr_avg = float(np.mean(np.var(F_clust[tr_idx], axis=0)))
         reg_cov = max(1e-6, gamma_tail * tr_avg)
 
+        cv_zstat: float | None = None
+        cv_pval: float | None = None
         if n_domains is not None:
             k_best = int(n_domains)
             gmm = _FullCellTiedGMM.fit_full_dataset(F_clust, n_components=k_best, reg_covar=reg_cov, n_init=8, seed=self.seed)
-        elif best_r2_cv <= 0.0:
+        elif not has_cv_var:
+            cv_zstat, cv_pval = 0.0, 1.0
             k_best = 1
             gmm = _FullCellTiedGMM.fit_full_dataset(F_clust, n_components=1, reg_covar=reg_cov, n_init=1, seed=self.seed)
         else:
-            k_best, gmm = self._select_auto_k_uncapped(F_clust, reg_cov)
+            cv_zstat, cv_pval = self._test_spatial_null_crossfit(
+                dec, X, fold_A, alpha=_NULL_ALPHA, X_csc=X_csc, X_csr=X_csr
+            )
+            if cv_pval >= _NULL_ALPHA:
+                k_best = 1
+                gmm = _FullCellTiedGMM.fit_full_dataset(F_clust, n_components=1, reg_covar=reg_cov, n_init=1, seed=self.seed)
+            else:
+                k_best, gmm = self._select_auto_k_uncapped(F_clust, reg_cov)
 
         lam_post_ratio = float((1.0 - gamma_tail) * max(0.1, 1.0 - lag1_pos))
         prob = gmm.predict_proba(F_clust)
@@ -580,6 +984,8 @@ class DomainModel:
         self.kurt_Z = kurt_Z
         self.gamma_tail = gamma_tail
         self.r2_cv = best_r2_cv
+        self.cv_zstat_ = cv_zstat
+        self.cv_pval_ = cv_pval
         self.rff = rff
         self.phi_mean = phi_mean
         self.phi_rms = phi_rms
