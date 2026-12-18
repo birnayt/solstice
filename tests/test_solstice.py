@@ -729,8 +729,6 @@ def test_multi_sample_domain_transform_matches_fit_under_batch_shift():
     r_one = m_one.fit(X[:len(c0)], c0, n_domains=2)
     r_one_shifted = m_one.transform(X[len(c0):], c0, samples_new=np.full(len(c0), "s1"))
     assert adjusted_rand_score(r_one.domains, r_one_shifted.domains) > 0.99
-
-
 def test_welch_nyquist_grid_thresholds_full_tile_count_not_per_quadrant():
     """Verify Welch tiling counts cells across all 4 disjoint quadrants before >=64 filtering and recovers periodic peaks."""
     from solstice.geometry import NyquistGrid
@@ -750,3 +748,56 @@ def test_welch_nyquist_grid_thresholds_full_tile_count_not_per_quadrant():
     wave = np.sin(2.0 * np.pi * coords[:, 0] / 80.0)
     P_wave = ng.power_spectrum_1d(wave)
     assert float(np.max(P_wave)) > 20.0 * float(np.median(P_wave))
+
+
+def test_multisample_svg_per_sample_standardization_and_rin_null_calibration():
+    """Verify multi-sample find_svgs calibrates heterogeneous depth/variance/sparse-donor nulls and keeps donor-specific power."""
+    from solstice.svg import find_svgs
+
+    rng = np.random.default_rng(2026)
+    cs = [_jittered_grid(25, 25, 10.0, rng, jitter=0.22) for _ in range(4)]
+    coords = np.vstack(cs)
+    samples = np.concatenate([[f"d{i}"] * len(cs[i]) for i in range(4)])
+    dec = SpatialComplex(coords, samples=samples, device="cpu", seed=0)
+
+    # 1. Heterogeneous-depth & sparse-donor Poisson spatial null (zero spatial signal)
+    X_pois = np.vstack([
+        np.log1p(rng.poisson(0.01, size=(len(cs[0]), 80)).astype(np.float64)),
+        np.log1p(rng.poisson(0.3, size=(len(cs[1]), 80)).astype(np.float64)),
+        np.log1p(rng.poisson(0.3, size=(len(cs[2]), 80)).astype(np.float64)),
+        np.log1p(rng.poisson(3.0, size=(len(cs[3]), 80)).astype(np.float64)),
+    ])
+    res_pois = find_svgs(dec, X_pois, seed=0)
+    assert np.all(np.isfinite(res_pois.pvals))
+    assert int(np.sum(res_pois.qvals < 0.05)) <= 1, f"Multi-sample heterogeneous Poisson null inflated: {int(np.sum(res_pois.qvals < 0.05))}/80"
+
+    # 2. Heteroscedastic Gaussian spatial null + planted multi-sample broad/focal/periodic SVGs
+    X_mix = np.vstack([
+        rng.normal(0.0, 0.5, size=(len(cs[0]), 80)),
+        rng.normal(0.0, 0.5, size=(len(cs[1]), 80)),
+        rng.normal(0.0, 0.5, size=(len(cs[2]), 80)),
+        rng.normal(0.0, 2.0, size=(len(cs[3]), 80)),
+    ])
+    for i in range(4):
+        idx = np.where(samples == f"d{i}")[0]
+        cx, cy = coords[idx, 0], coords[idx, 1]
+        sc_i = 2.0 if i == 3 else 0.5
+        X_mix[idx, 0:3] += (sc_i * 1.0 * np.sin(np.pi * cx / 250.0))[:, None]
+        hot = np.argsort(np.hypot(cx - 125.0, cy - 125.0))[:20]
+        X_mix[idx[hot], 3:6] += sc_i * 2.5
+        X_mix[idx, 6:9] += (sc_i * 0.8 * np.sin(2.0 * np.pi * cx / 50.0))[:, None]
+    res_mix = find_svgs(dec, X_mix, seed=0)
+    assert int(np.sum(res_mix.qvals[:9] < 0.05)) == 9, f"Missed multi-sample SVGs: {res_mix.qvals[:9]}"
+    assert int(np.sum(res_mix.qvals[9:] < 0.05)) <= 2, f"Multi-sample heteroscedastic null inflated: {int(np.sum(res_mix.qvals[9:] < 0.05))}/71"
+
+    # 3. Donor-specific broad + moderate periodic SVGs (expressed only in d0, all-zero in d1..d3)
+    X_d0 = np.zeros((len(coords), 40), dtype=np.float64)
+    idx0 = np.where(samples == "d0")[0]
+    X_d0[idx0] = rng.normal(0.0, 1.0, size=(len(idx0), 40))
+    X_d0[idx0, 0:3] += (0.8 * np.sin(np.pi * coords[idx0, 0] / 250.0))[:, None]
+    X_d0[idx0, 3:9] += (0.38 * np.sin(2.0 * np.pi * coords[idx0, 0] / 40.0))[:, None]
+    res_d0 = find_svgs(dec, X_d0, seed=0)
+    assert int(np.sum(res_d0.qvals[:3] < 0.05)) == 3, f"Missed donor-specific broad SVGs: {res_d0.qvals[:3]}"
+    assert int(np.sum(res_d0.qvals[3:9] < 0.05)) >= 5, f"Missed donor-specific periodic SVGs: {res_d0.qvals[3:9]}"
+    assert float(np.max(res_d0.table["p_periodic_whittle"].values[3:9])) < 0.05
+    assert int(np.sum(res_d0.qvals[9:] < 0.05)) <= 2

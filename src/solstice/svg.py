@@ -71,6 +71,9 @@ def find_svgs(
     rng = np.random.default_rng(seed + 303)
     Z_p1 = rng.normal(0.0, 1.0, size=(N, n_half))
     Z_p2 = rng.normal(0.0, 1.0, size=(N, n_half))
+    if dec.n_samples > 1:
+        Z_p1 = _center_by_sample(Z_p1, dec)
+        Z_p2 = _center_by_sample(Z_p2, dec)
 
     # Stream probe resolvents scale-by-scale (2 live tensors instead of 2 * len(lams) -> 4x lower probe RAM at 5M!)
     M_vec = dec.M_diag[:, None]
@@ -90,18 +93,31 @@ def find_svgs(
             Bt_z1 = M_vec * (dec.solve_resolvent(Z_p1 / M_vec, lam) - dec.solve_resolvent(Z_p1 / M_vec, lam_next))
             gp1_curr, gp2_curr = gp1_next, gp2_next
         else:
-            Bp1 = gp1_curr - gp1_curr.mean(axis=0, keepdims=True)
-            Bp2 = gp2_curr - gp2_curr.mean(axis=0, keepdims=True)
-            Bt_Bp1 = M_vec * dec.solve_resolvent(Bp1 / M_vec, lam)
-            Bt_Bp1 = Bt_Bp1 - Bt_Bp1.mean(axis=0, keepdims=True)
-            Z_c1 = Z_p1 - Z_p1.mean(axis=0, keepdims=True)
-            Bt_z1 = M_vec * dec.solve_resolvent(Z_c1 / M_vec, lam)
-            Bt_z1 = Bt_z1 - Bt_z1.mean(axis=0, keepdims=True)
+            Bp1 = _center_by_sample(gp1_curr, dec)
+            Bp2 = _center_by_sample(gp2_curr, dec)
+            Bt_Bp1 = _center_by_sample(M_vec * dec.solve_resolvent(Bp1 / M_vec, lam), dec)
+            Z_c1 = Z_p1 if dec.n_samples > 1 else (Z_p1 - Z_p1.mean(axis=0, keepdims=True))
+            Bt_z1 = _center_by_sample(M_vec * dec.solve_resolvent(Z_c1 / M_vec, lam), dec)
 
         tr1 = float(np.sum(Bp1 ** 2) + np.sum(Bp2 ** 2)) / (2.0 * n_half)
         tr2 = float(np.sum(Bt_Bp1 ** 2)) / float(n_half)
         A_ii = np.mean(Bt_z1 ** 2, axis=1)
         sum_Aii2 = float(np.sum(A_ii ** 2))
+        if dec.n_samples > 1:
+            tr1_by_s = np.array(
+                [float(np.sum(Bp1[ix] ** 2) + np.sum(Bp2[ix] ** 2)) / (2.0 * n_half) for ix in dec.sample_indices],
+                dtype=np.float64,
+            )
+            tr2_by_s = np.array(
+                [float(np.sum(Bt_Bp1[ix] ** 2)) / float(n_half) for ix in dec.sample_indices],
+                dtype=np.float64,
+            )
+            sum_Aii2_by_s = np.array(
+                [float(np.sum(A_ii[ix] ** 2)) for ix in dec.sample_indices],
+                dtype=np.float64,
+            )
+        else:
+            tr1_by_s = tr2_by_s = sum_Aii2_by_s = None
 
         raw_v = np.mean(Bp1 ** 2, axis=1)
         sm_v = np.maximum(dec.solve_resolvent(raw_v, max(2.0 * lam, 2.5 * dec.h0)), 0.30 * float(np.median(raw_v)))
@@ -126,6 +142,9 @@ def find_svgs(
             "tr1": tr1,
             "tr2": tr2,
             "sum_Aii2": sum_Aii2,
+            "tr1_by_s": tr1_by_s,
+            "tr2_by_s": tr2_by_s,
+            "sum_Aii2_by_s": sum_Aii2_by_s,
             "sig_eff": sig_i * scale_cal,
             "w_max": w_max_i,
             "L_top": L_top,
@@ -179,20 +198,46 @@ def find_svgs(
             Rb, _ = gcv_ridge_residual(state_basis, Xb, device=dec.device)
         else:
             Rb = _center_by_sample(Xb, dec)
-        sd = np.std(Rb, axis=0, keepdims=True)
-        valid_col = (sd.ravel() > 1e-8) & np.all(np.isfinite(Rb), axis=0)
-        Rb = np.where(valid_col[None, :], Rb / np.maximum(sd, 1e-8), 0.0)
+        if dec.n_samples <= 1:
+            sd = np.std(Rb, axis=0, keepdims=True)
+            valid_col = (sd.ravel() > 1e-8) & np.all(np.isfinite(Rb), axis=0)
+            Rb = np.where(valid_col[None, :], Rb / np.maximum(sd, 1e-8), 0.0)
 
-        kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0)
-        M_inf = np.max(np.abs(Rb), axis=0)  # Max |r_ij| per gene for exact Bernstein focal bound!
+            kappa4 = np.where(valid_col, np.maximum(0.0, np.mean(Rb ** 4, axis=0) - 3.0), 0.0)
+            M_inf = np.max(np.abs(Rb), axis=0)  # Max |r_ij| per gene for exact Bernstein focal bound!
+            ok_by_s = kappa4_by_s = M_inf_by_s = None
 
-        R_int = np.zeros_like(Rb)
-        for j in range(gb):
-            if valid_col[j]:
-                rk = rankdata(Rb[:, j])
-                ri = norm.ppf((rk - 0.375) / (N + 0.25))
-                ri = (ri - float(np.mean(ri))) / max(float(np.std(ri)), 1.0)
-                R_int[:, j] = ri
+            R_int = np.zeros_like(Rb)
+            for j in range(gb):
+                if valid_col[j]:
+                    rk = rankdata(Rb[:, j])
+                    ri = norm.ppf((rk - 0.375) / (N + 0.25))
+                    ri = (ri - float(np.mean(ri))) / max(float(np.std(ri)), 1.0)
+                    R_int[:, j] = ri
+        else:
+            fin_col = np.all(np.isfinite(Rb), axis=0)
+            R_int = np.zeros_like(Rb)
+            ok_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64)
+            kappa4_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64)
+            M_inf_by_s = np.zeros((dec.n_samples, gb), dtype=np.float64)
+            for s_i, idx_s in enumerate(dec.sample_indices):
+                Rs = Rb[idx_s] - Rb[idx_s].mean(axis=0, keepdims=True)
+                sd_s = np.std(Rs, axis=0, keepdims=True)
+                ok_s = fin_col & (sd_s.ravel() > 1e-8)
+                ok_by_s[s_i] = ok_s.astype(np.float64)
+                Rs_n = np.where(ok_s[None, :], Rs / np.maximum(sd_s, 1e-8), 0.0)
+                Rb[idx_s] = Rs_n
+                kappa4_by_s[s_i] = np.where(ok_s, np.maximum(0.0, np.mean(Rs_n ** 4, axis=0) - 3.0), 0.0)
+                M_inf_by_s[s_i] = np.where(ok_s, np.max(np.abs(Rs_n), axis=0), 0.0)
+                if np.any(ok_s):
+                    ns = len(idx_s)
+                    rk_mat = rankdata(Rs_n[:, ok_s], axis=0)
+                    ri_mat = norm.ppf((rk_mat - 0.375) / (ns + 0.25))
+                    ri_mat -= np.mean(ri_mat, axis=0, keepdims=True)
+                    ri_mat /= np.maximum(np.std(ri_mat, axis=0, keepdims=True), 1.0)
+                    R_int[np.ix_(idx_s, np.where(ok_s)[0])] = ri_mat
+            valid_col = np.any(ok_by_s > 0.0, axis=0)
+            kappa4 = M_inf = None
 
         GR = [dec.solve_resolvent(Rb, float(l)) for l in lams]
         GR_i = [dec.solve_resolvent(R_int, float(l)) for l in lams]
@@ -203,24 +248,42 @@ def find_svgs(
                 BR = GR[m_i] - GR[m_i + 1]
                 Bi = GR_i[m_i] - GR_i[m_i + 1]
             else:
-                BR = GR[m_i] - GR[m_i].mean(axis=0, keepdims=True)
-                Bi = GR_i[m_i] - GR_i[m_i].mean(axis=0, keepdims=True)
+                BR = _center_by_sample(GR[m_i], dec)
+                Bi = _center_by_sample(GR_i[m_i], dec)
 
             Q = np.sum(BR ** 2, axis=0)
-            pg = np.array([
-                satterthwaite_chi2_pvalue(Q[j], meta["tr1"], meta["tr2"] + 0.5 * kappa4[j] * meta["sum_Aii2"])
-                if valid_col[j] else 1.0
-                for j in range(gb)
-            ])
+            if ok_by_s is None:
+                pg = np.array([
+                    satterthwaite_chi2_pvalue(Q[j], meta["tr1"], meta["tr2"] + 0.5 * kappa4[j] * meta["sum_Aii2"])
+                    if valid_col[j] else 1.0
+                    for j in range(gb)
+                ])
+            else:
+                tr1_g = meta["tr1_by_s"] @ ok_by_s
+                tr2_g = meta["tr2_by_s"] @ ok_by_s + 0.5 * (meta["sum_Aii2_by_s"] @ kappa4_by_s)
+                pg = np.array([
+                    satterthwaite_chi2_pvalue(Q[j], float(tr1_g[j]), float(tr2_g[j]))
+                    if valid_col[j] else 1.0
+                    for j in range(gb)
+                ])
             # 1) RIN GKF focal z-max (exact for dense/heavy-tailed continuous genes)
             sig_e = meta["sig_eff"][:, None]
             zmax_rin = np.max(np.abs(Bi) / sig_e, axis=0)
             # 2) Exact Bernstein count-aware focal z-max on BR:
             #    P(|S_i| >= t) <= 2 exp(-0.5 * t^2 / (sig_i^2 + (1/3) * M_g * w_max_i * t))
             #    Suppresses single-cell sparse spikes (z_bern <= sqrt(3)!) while restoring sparse multi-cell hotspot power!
-            abs_BR = np.abs(BR)
-            bern_denom = np.sqrt((sig_e ** 2) + (1.0 / 3.0) * (meta["w_max"][:, None] * M_inf[None, :]) * abs_BR)
-            zmax_bern = np.max(abs_BR / np.maximum(bern_denom, 1e-12), axis=0)
+            if M_inf_by_s is None:
+                abs_BR = np.abs(BR)
+                bern_denom = np.sqrt((sig_e ** 2) + (1.0 / 3.0) * (meta["w_max"][:, None] * M_inf[None, :]) * abs_BR)
+                zmax_bern = np.max(abs_BR / np.maximum(bern_denom, 1e-12), axis=0)
+            else:
+                zmax_bern = np.zeros(gb, dtype=np.float64)
+                for s_i, idx_s in enumerate(dec.sample_indices):
+                    abs_s = np.abs(BR[idx_s])
+                    sig_s = sig_e[idx_s]
+                    w_s = meta["w_max"][idx_s, None]
+                    b_den = np.sqrt((sig_s ** 2) + (1.0 / 3.0) * (w_s * M_inf_by_s[s_i][None, :]) * abs_s)
+                    zmax_bern = np.maximum(zmax_bern, np.max(abs_s / np.maximum(b_den, 1e-12), axis=0))
             # Combine both via smooth max -> valid GKF bound; exact null calibration verified on Poisson(0.003..1.0)!
             zmax = np.maximum(zmax_rin, zmax_bern)
 
@@ -237,7 +300,9 @@ def find_svgs(
             if not valid_col[j]:
                 continue
             ps_samp = []
-            for gr, idx_s, kv_c, kv_r, nm_c, nm_r, P_rad in whittle_specs:
+            for s_w, (gr, idx_s, kv_c, kv_r, nm_c, nm_r, P_rad) in enumerate(whittle_specs):
+                if ok_by_s is not None and ok_by_s[s_w, j] <= 0.0:
+                    continue
                 if nm_c + nm_r == 0:
                     continue
                 Sg = gr.power_spectrum_1d(R_int[idx_s, j]) / P_rad
