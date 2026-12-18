@@ -729,6 +729,8 @@ def test_multi_sample_domain_transform_matches_fit_under_batch_shift():
     r_one = m_one.fit(X[:len(c0)], c0, n_domains=2)
     r_one_shifted = m_one.transform(X[len(c0):], c0, samples_new=np.full(len(c0), "s1"))
     assert adjusted_rand_score(r_one.domains, r_one_shifted.domains) > 0.99
+
+
 def test_welch_nyquist_grid_thresholds_full_tile_count_not_per_quadrant():
     """Verify Welch tiling counts cells across all 4 disjoint quadrants before >=64 filtering and recovers periodic peaks."""
     from solstice.geometry import NyquistGrid
@@ -772,23 +774,30 @@ def test_multisample_svg_per_sample_standardization_and_rin_null_calibration():
     assert int(np.sum(res_pois.qvals < 0.05)) <= 1, f"Multi-sample heterogeneous Poisson null inflated: {int(np.sum(res_pois.qvals < 0.05))}/80"
 
     # 2. Heteroscedastic Gaussian spatial null + planted multi-sample broad/focal/periodic SVGs
-    X_mix = np.vstack([
-        rng.normal(0.0, 0.5, size=(len(cs[0]), 80)),
-        rng.normal(0.0, 0.5, size=(len(cs[1]), 80)),
-        rng.normal(0.0, 0.5, size=(len(cs[2]), 80)),
-        rng.normal(0.0, 2.0, size=(len(cs[3]), 80)),
-    ])
-    for i in range(4):
-        idx = np.where(samples == f"d{i}")[0]
-        cx, cy = coords[idx, 0], coords[idx, 1]
-        sc_i = 2.0 if i == 3 else 0.5
-        X_mix[idx, 0:3] += (sc_i * 1.0 * np.sin(np.pi * cx / 250.0))[:, None]
-        hot = np.argsort(np.hypot(cx - 125.0, cy - 125.0))[:20]
-        X_mix[idx[hot], 3:6] += sc_i * 2.5
-        X_mix[idx, 6:9] += (sc_i * 0.8 * np.sin(2.0 * np.pi * cx / 50.0))[:, None]
-    res_mix = find_svgs(dec, X_mix, seed=0)
-    assert int(np.sum(res_mix.qvals[:9] < 0.05)) == 9, f"Missed multi-sample SVGs: {res_mix.qvals[:9]}"
-    assert int(np.sum(res_mix.qvals[9:] < 0.05)) <= 2, f"Multi-sample heteroscedastic null inflated: {int(np.sum(res_mix.qvals[9:] < 0.05))}/71"
+    # Pooled across 5 independent draws (45 true SVGs + 355 null genes; binomial 99% bound at <= 3.0% = 10/355)
+    n_true_hits = 0
+    n_null_hits = 0
+    for rep in range(5):
+        rng_m = np.random.default_rng(2026 + rep)
+        X_mix = np.vstack([
+            rng_m.normal(0.0, 0.5, size=(len(cs[0]), 80)),
+            rng_m.normal(0.0, 0.5, size=(len(cs[1]), 80)),
+            rng_m.normal(0.0, 0.5, size=(len(cs[2]), 80)),
+            rng_m.normal(0.0, 2.0, size=(len(cs[3]), 80)),
+        ])
+        for i in range(4):
+            idx = np.where(samples == f"d{i}")[0]
+            cx, cy = coords[idx, 0], coords[idx, 1]
+            sc_i = 2.0 if i == 3 else 0.5
+            X_mix[idx, 0:3] += (sc_i * 1.0 * np.sin(np.pi * cx / 250.0))[:, None]
+            hot = np.argsort(np.hypot(cx - 125.0, cy - 125.0))[:20]
+            X_mix[idx[hot], 3:6] += sc_i * 2.5
+            X_mix[idx, 6:9] += (sc_i * 0.8 * np.sin(2.0 * np.pi * cx / 50.0))[:, None]
+        res_mix = find_svgs(dec, X_mix, seed=0)
+        n_true_hits += int(np.sum(res_mix.qvals[:9] < 0.05))
+        n_null_hits += int(np.sum(res_mix.qvals[9:] < 0.05))
+    assert n_true_hits == 45, f"Missed multi-sample SVGs across 5 draws: {n_true_hits}/45"
+    assert n_null_hits <= 10, f"Multi-sample heteroscedastic null inflated across 5 draws: {n_null_hits}/355"
 
     # 3. Donor-specific broad + moderate periodic SVGs (expressed only in d0, all-zero in d1..d3)
     X_d0 = np.zeros((len(coords), 40), dtype=np.float64)
@@ -801,3 +810,144 @@ def test_multisample_svg_per_sample_standardization_and_rin_null_calibration():
     assert int(np.sum(res_d0.qvals[3:9] < 0.05)) >= 5, f"Missed donor-specific periodic SVGs: {res_d0.qvals[3:9]}"
     assert float(np.max(res_d0.table["p_periodic_whittle"].values[3:9])) < 0.05
     assert int(np.sum(res_d0.qvals[9:] < 0.05)) <= 2
+
+
+def test_v070_ols_orth_exact_fwl_and_woodbury_reml_identity():
+    """Verify exact alpha=0 FWL orthogonality and Woodbury Harville REML parity against explicit Q^T V Q."""
+    from solstice.canonical import ols_orth_residual
+    from solstice.ccc import _SingleSampleREMLSPDE
+
+    rng = np.random.default_rng(701)
+    coords = _jittered_grid(12, 12, 10.0, rng)
+    N = len(coords)
+    W = rng.normal(size=(N, 15))
+    z = rng.normal(size=N)
+    y = rng.normal(size=N)
+    z_perp, _ = ols_orth_residual(W, z)
+    y_perp, _ = ols_orth_residual(W, y)
+    assert abs(float(z_perp @ y) - float(z_perp @ y_perp)) < 1e-11
+    assert np.max(np.abs(W.T @ z_perp)) < 1e-11
+
+    eng = _SingleSampleREMLSPDE(coords, h0=10.0, L_omega=160.0, seed=0)
+    W0 = eng.orthonormalize_nuisance(W[eng.sub_idx])
+    Y_sub = rng.normal(size=(eng.m, 4))
+    nll_w, h2_w, sig2_w = eng.fit_reml_profile_sub(Y_sub, W0)
+
+    # Explicit nullspace Q of W0
+    Uw, _, _ = np.linalg.svd(W0, full_matrices=True)
+    Q = Uw[:, W0.shape[1] :]
+    m_eff = Q.shape[1]
+    cs = coords[eng.sub_idx]
+    D = np.sqrt(((cs[:, None, :] - cs[None, :, :]) ** 2).sum(-1))
+    nll_ref = np.full((len(eng.ell_grid), 4), np.inf)
+    for ei, ell in enumerate(eng.ell_grid):
+        x = np.sqrt(3.0) * D / float(ell)
+        K = (1.0 + x) * np.exp(-x)
+        Qy = Q.T @ Y_sub
+        for h2 in eng.h2_grid:
+            V = h2 * K + (1.0 - h2) * np.eye(eng.m)
+            QVQ = Q.T @ V @ Q
+            L = np.linalg.cholesky(QVQ + 1e-11 * np.eye(m_eff))
+            ld = 2.0 * float(np.sum(np.log(np.diag(L))))
+            sol = np.linalg.solve(L, Qy)
+            s2 = np.sum(sol * sol, axis=0) / m_eff
+            nll = ld + m_eff * np.log(np.maximum(s2, 1e-18))
+            nll_ref[ei] = np.minimum(nll_ref[ei], nll)
+    assert np.allclose(nll_w, nll_ref, rtol=1e-6, atol=1e-6), f"Woodbury REML mismatch: {np.max(np.abs(nll_w - nll_ref))}"
+
+
+def test_v070_contact_field_exact_and_shift_invariant_w_het():
+    """Verify is_contact=True equals dec.G0 @ F (fold-invariant, 0 self-leakage) and w_het is shift-invariant."""
+    from solstice.ccc import cross_fitted_field
+
+    rng = np.random.default_rng(702)
+    coords = _jittered_grid(18, 18, 10.0, rng)
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    N = dec.N
+    F = rng.normal(size=(N, 5))
+    f1 = rng.integers(0, 3, size=N)
+    f2 = rng.integers(0, 3, size=N)
+    u1 = cross_fitted_field(dec, F, 0.75 * dec.h0, f1, is_contact=True)
+    u2 = cross_fitted_field(dec, F, 0.75 * dec.h0, f2, is_contact=True)
+    assert np.allclose(u1, dec.G0 @ F, atol=1e-14)
+    assert np.array_equal(u1, u2)
+
+    X = rng.normal(1.0, 0.5, size=(N, 20))
+    dom = (coords[:, 0] > 90.0).astype(int)
+    m = SOLSTICE(device="cpu", seed=0)
+    m.complex_ = dec
+    w1 = float(m.find_signaling(X, [(0, 1, [2])], domains=dom, include_nonlinear=False).table.loc[0, "w_het"])
+    X_sh = X.copy()
+    X_sh[:, 1] += 100.0
+    w2 = float(m.find_signaling(X_sh, [(0, 1, [2])], domains=dom, include_nonlinear=False).table.loc[0, "w_het"])
+    assert abs(w1 - w2) < 1e-4, f"w_het shifted under R -> R+100: {w1} vs {w2}"
+
+
+def test_v070_serial_section_conductance_scales_with_inverse_dz():
+    """Verify serial-section 3D prism conductance floor scales dimensionally as h0^2 / dz_gap."""
+    gx, gy = np.meshgrid(np.arange(6, dtype=float) * 10.0, np.arange(6, dtype=float) * 10.0)
+    xy = np.column_stack([gx.ravel(), gy.ravel()])
+    c_100 = np.vstack([np.column_stack([xy, np.zeros(len(xy))]), np.column_stack([xy, np.full(len(xy), 1000.0)])])
+    c_200 = np.vstack([np.column_stack([xy, np.zeros(len(xy))]), np.column_stack([xy, np.full(len(xy), 2000.0)])])
+    d1 = SpatialComplex(c_100, device="cpu", seed=0)
+    d2 = SpatialComplex(c_200, device="cpu", seed=0)
+    assert d1.operator_mode == "serial_section_dec_3d" and d2.operator_mode == "serial_section_dec_3d"
+    wz1 = float(np.median(d1.star1[np.abs(c_100[d1.edges[:, 0], 2] - c_100[d1.edges[:, 1], 2]) > 500.0]))
+    wz2 = float(np.median(d2.star1[np.abs(c_200[d2.edges[:, 0], 2] - c_200[d2.edges[:, 1], 2]) > 500.0]))
+    assert abs(wz1 / wz2 - 2.0) < 1e-6, f"Expected exact 2x conductance drop, got {wz1 / wz2:.4f}"
+
+
+def test_v070_sparse_rin_parity_and_component_centering():
+    """Verify exact sparse Blom RIN parity (incl. negatives & explicit zeros) and ker(K) component centering."""
+    from scipy.stats import norm, rankdata
+    from solstice.svg import _sparse_rin_col, _build_component_projector, _center_by_component
+
+    rng = np.random.default_rng(704)
+    arr = rng.choice([-3.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 2.0], size=(400, 6))
+    Xsp = sp.csc_matrix(arr)
+    Xsp.data = Xsp.data.copy()
+    for j in range(6):
+        r_sp = _sparse_rin_col(Xsp[:, j], 400)
+        rk = rankdata(arr[:, j])
+        ri = norm.ppf((rk - 0.375) / 400.25)
+        r_dn = (ri - ri.mean()) / max(ri.std(), 1.0)
+        assert np.allclose(r_sp, r_dn, atol=1e-12)
+
+    # Disconnected single isolated cell far from a cluster
+    c_main = _jittered_grid(8, 8, 10.0, rng)
+    coords = np.vstack([c_main, np.array([[5000.0, 5000.0]])])
+    dec = SpatialComplex(coords, device="cpu", seed=0)
+    n_cc, lbl, inv = _build_component_projector(dec)
+    assert n_cc >= 2
+    Y = rng.normal(size=(len(coords), 3))
+    Y[-1] = [100.0, -50.0, 25.0]
+    Yc = _center_by_component(Y, n_cc, lbl, inv)
+    assert np.allclose(Yc[-1], 0.0, atol=1e-12), f"Isolated node not zeroed: {Yc[-1]}"
+
+
+def test_v070_streaming_welch_all_tiles_and_lso_bennett_outlier_invariance():
+    """Verify NyquistGrid streams all >16 populated tiles and LSO-Bennett stays finite & outlier-resistant."""
+    from solstice import find_svgs
+    from solstice.geometry import NyquistGrid
+
+    rng = np.random.default_rng(705)
+    coords = rng.uniform(0.0, 500.0, size=(20_000, 2))
+    ng = NyquistGrid(coords, h0=0.5, L_omega=707.0, max_dim=256)
+    assert ng.use_welch is True
+    assert len(ng._welch_tiles) > 16, f"Expected >16 streamed Welch tiles, got {len(ng._welch_tiles)}"
+    P = ng.power_spectrum_1d(rng.normal(size=20_000))
+    assert P.shape == ng.k2.shape and np.all(np.isfinite(P))
+
+    # LSO-Bennett on a 40x40 grid with sparse 1%->15% hotspot + single-cell outlier=50
+    c = _jittered_grid(40, 40, 10.0, rng)
+    dec = SpatialComplex(c, device="cpu", seed=0)
+    disc = np.linalg.norm(c - np.array([200.0, 200.0]), axis=1) <= 50.0
+    rates = np.full((len(c), 12), 0.01)
+    rates[disc, :4] = 0.25
+    X = rng.poisson(rates).astype(float)
+    X_out = X.copy()
+    X_out[0, :4] = 50.0
+    s1 = find_svgs(dec, sp.csr_matrix(X), seed=0).table
+    s2 = find_svgs(dec, sp.csr_matrix(X_out), seed=0).table
+    assert int((s1.p_focal_gkf.values[:4] < 0.05).sum()) >= 3
+    assert int((s2.p_focal_gkf.values[:4] < 0.05).sum()) >= 3

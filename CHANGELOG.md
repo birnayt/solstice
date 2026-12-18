@@ -2,9 +2,11 @@
 
 All notable changes to SOLSTICE (`solstice-spatial`).
 
-## Unreleased
+## v0.7.0 — 2026-12-17
 
-- Per-sample centering is now applied in `DomainModel.transform()` for multi-sample models (#6).
+- **Full-nuisance Harville REML & matrix-free all-gene CCC:** Exact α = 0 OLS FWL orthogonalization, full-nuisance Harville profile-REML on unprojected targets with 95% CI variance maximization, Nyquist-hybrid SPDE–DEC / 2× FFT quadrature, shift-invariant `w_het`, direct `G0` contact fields, and a matrix-free all-gene ACAT score test cutting 1M × 5k sparse default CCC peak RSS from 58.18 GB to 19.91 GB and cutting 1,600–2,500-cell smooth-GRF false positives to 1.5–2.2% (0.3% at FDR).
+- **Sparse focal SVGs & streaming Welch Whittle:** Outlier-resistant leave-self-out binary-indicator Bennett focal scoring on the pole-free resolvent (19/50 vs 1/50 fused power on weak 1% → 5% sparse hotspots; 313/313 Xenium SVGs), exact sparse O(nnz log nnz) Blom RIN, per-connected-component `ker(K)` coarsest-band centering, and streaming all-tile 2D Welch Whittle with Gamma–Satterthwaite probe-variance calibration.
+- **Community fixes integrated:** Per-sample centering in `DomainModel.transform()` (#6, @kvnloo), per-sample SVG standardization, Blom RIN, trace-weighting, and absent-donor Whittle skipping (#8, @birnayt), and two-pass full-tile Welch quadrant counting (#9, @birnayt), plus dimensional `h0^2 / dz` serial-section prism conductance floor.
 
 ## v0.6.0 — 2026-12-17
 

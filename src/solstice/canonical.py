@@ -1,5 +1,5 @@
 """
-Mathematical canonicalization primitives for SOLSTICE v0.6.0 (native 2D & 3D, zero tuning knobs).
+Mathematical canonicalization primitives for SOLSTICE v0.7.0 (native 2D & 3D, zero tuning knobs).
 """
 from __future__ import annotations
 import numpy as np
@@ -138,6 +138,63 @@ def gcv_ridge_residual(W: np.ndarray, Y: np.ndarray, device: str = "cpu"):
     for j in range(Y2.shape[1]):
         a = alphas[best_idx[j]]
         Beta[:, j] = V @ (VtWtY[:, j] / (s2 + a))
+
+    if use_gpu:
+        Y_hat = np.empty_like(Y2, dtype=np.float64)
+        for j0 in range(0, Y2.shape[1], c_blk):
+            j1 = min(Y2.shape[1], j0 + c_blk)
+            Y_hat[:, j0:j1] = (Wa_t @ _torch.from_numpy(Beta[:, j0:j1].astype(np.float32)).cuda()).cpu().numpy().astype(np.float64)
+        del Wa_t
+    else:
+        Y_hat = Wa @ Beta
+    R = Y2 - Y_hat
+    if Y.ndim == 1:
+        return R[:, 0], Y_hat[:, 0]
+    return R, Y_hat
+
+
+
+
+def ols_orth_residual(W: np.ndarray, Y: np.ndarray, device: str = "cpu"):
+    """Exact alpha=0 OLS orthogonal projection Y - W Beta via p x p Gram eigendecomposition (exact FWL)."""
+    N = W.shape[0]
+    Y2 = Y[:, None].astype(np.float64) if Y.ndim == 1 else np.asarray(Y, dtype=np.float64)
+    W_arr = np.asarray(W, dtype=np.float64)
+    col_sc = np.sqrt(np.mean(W_arr ** 2, axis=0))
+    keep_c = col_sc > 1e-12
+    if np.any(keep_c):
+        Ws = W_arr[:, keep_c] / col_sc[keep_c][None, :]
+        Wa = np.hstack([np.ones((N, 1), dtype=np.float64), Ws])
+    else:
+        Wa = np.ones((N, 1), dtype=np.float64)
+
+    use_gpu = (
+        device == "cuda"
+        and N >= 30_000
+        and _HAS_TORCH
+        and _torch.cuda.is_available()
+        and (N * Wa.shape[1] * 4 <= 1_000_000_000)
+    )
+    if use_gpu:
+        Wa_t = _torch.from_numpy(np.ascontiguousarray(Wa, dtype=np.float32)).cuda()
+        G_mat = (Wa_t.T @ Wa_t).to(_torch.float64).cpu().numpy()
+        c_blk = max(16, min(Y2.shape[1], int(150_000_000 // max(N, 1))))
+        WtY = np.empty((Wa.shape[1], Y2.shape[1]), dtype=np.float64)
+        for j0 in range(0, Y2.shape[1], c_blk):
+            j1 = min(Y2.shape[1], j0 + c_blk)
+            Yb_t = _torch.from_numpy(np.ascontiguousarray(Y2[:, j0:j1], dtype=np.float32)).cuda()
+            WtY[:, j0:j1] = (Wa_t.T @ Yb_t).to(_torch.float64).cpu().numpy()
+            del Yb_t
+    else:
+        G_mat = Wa.T @ Wa
+        WtY = Wa.T @ Y2
+
+    s2, V = np.linalg.eigh(G_mat)
+    s2_max = max(float(s2[-1]), 1e-12)
+    pos = s2 > (s2_max * 1e-12)
+    s2 = s2[pos]
+    V = V[:, pos]
+    Beta = V @ ((V.T @ WtY) / s2[:, None])
 
     if use_gpu:
         Y_hat = np.empty_like(Y2, dtype=np.float64)

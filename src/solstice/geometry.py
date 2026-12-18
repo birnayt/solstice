@@ -198,7 +198,7 @@ def _serial_section_dec_3d(coords3d: np.ndarray, uniq_z: np.ndarray, z_inv: np.n
         # Exact 3D finite-volume prism conductance across face area A_face = 0.5*(star0_2d[u]+star0_2d[v]):
         # w_z = A_face / dz_gap
         a_face = 0.5 * (star0_2d_all[eu] + star0_2d_all[ev])
-        w_z = np.maximum(a_face / max(dz_gap, 1e-8), 0.05 * h0_xy)
+        w_z = np.maximum(a_face / max(dz_gap, 1e-8), 0.05 * (h0_xy ** 2) / max(dz_gap, 1e-8))
         all_u.append(eu)
         all_v.append(ev)
         all_elen.append(np.maximum(d3, max(1e-3 * h0_xy, 1e-8)))
@@ -1009,10 +1009,10 @@ class NyquistGrid:
                     if np.any(keep_t):
                         cand_keys = uniq_tiles[keep_t]
                         cand_cnt = tot_cnt[keep_t]
-                        top_ord = np.argsort(-cand_cnt, kind="mergesort")[:16]
+                        top_ord = np.argsort(-cand_cnt, kind="mergesort")
                         chosen_keys = cand_keys[top_ord]
 
-                # Pass 2: gather cell indices only for the <= 16 chosen tiles
+                # Pass 2: gather cell indices for ALL chosen tiles in O(N log N) via sort-split (streamed in power_spectrum_1d)
                 tile_cells: dict[int, list[np.ndarray]] = {int(k): [] for k in chosen_keys}
                 if len(chosen_keys) > 0:
                     chosen_sorted = np.sort(chosen_keys)
@@ -1023,10 +1023,14 @@ class NyquistGrid:
                             continue
                         sub_idx = idx_ok[in_chosen]
                         sub_keys = keys[in_chosen]
-                        for k_val in np.unique(sub_keys):
-                            tile_cells[int(k_val)].append(sub_idx[sub_keys == k_val])
+                        ord_s = np.argsort(sub_keys)
+                        sk = sub_keys[ord_s]
+                        si = sub_idx[ord_s]
+                        uk_s, st_s, cnt_s = np.unique(sk, return_index=True, return_counts=True)
+                        for k_val, s_v, c_v in zip(uk_s, st_s, cnt_s):
+                            tile_cells[int(k_val)].append(si[s_v : s_v + c_v])
 
-                # Build Hann-windowed bilinear index tables for up to 16 most populated tiles (O(N), full Nyquist in 2D!)
+                # Build Hann-windowed bilinear index tables for ALL populated tiles (streamed in power_spectrum_1d)
                 hann1 = np.hanning(tile_d)
                 for k_val in chosen_keys:
                     tx_i, ty_i = int(k_val // m1), int(k_val % m1)
@@ -1104,10 +1108,17 @@ class NyquistGrid:
         if n_t == 0:
             return np.zeros_like(self.k2)
         g_size = int(np.prod(self.shape))
-        stack = np.zeros((n_t, g_size), dtype=np.float64)
-        for ti, (c_ids, c_idx, c_w) in enumerate(self._welch_tiles):
-            fc = f[c_ids]
-            for idx, w in zip(c_idx, c_w):
-                stack[ti] += np.bincount(idx, weights=fc * w, minlength=g_size)
-        F_hat = rfftn(stack.reshape((n_t,) + self.shape), axes=tuple(range(1, self.ndim + 1)))
-        return np.mean(np.abs(F_hat) ** 2, axis=0)
+        acc = np.zeros_like(self.k2, dtype=np.float64)
+        chunk = 16
+        axes_fft = tuple(range(1, self.ndim + 1))
+        for t0 in range(0, n_t, chunk):
+            sub = self._welch_tiles[t0 : t0 + chunk]
+            m_t = len(sub)
+            stack = np.zeros((m_t, g_size), dtype=np.float64)
+            for ti, (c_ids, c_idx, c_w) in enumerate(sub):
+                fc = f[c_ids]
+                for idx, w in zip(c_idx, c_w):
+                    stack[ti] += np.bincount(idx, weights=fc * w, minlength=g_size)
+            F_hat = rfftn(stack.reshape((m_t,) + self.shape), axes=axes_fft)
+            acc += np.sum(np.abs(F_hat) ** 2, axis=0)
+        return acc / float(n_t)
