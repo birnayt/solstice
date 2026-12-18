@@ -977,8 +977,11 @@ class NyquistGrid:
             # Hash occupied tile base coords
             if self.ndim == 2:
                 m1 = int(n_t[1]) + 2
-                # Include each cell in tile t_c and t_c - 1 along each axis (50% overlap)
-                tile_dict: dict[tuple[int, int], list[np.ndarray]] = {}
+                # Include each cell in tile t_c and t_c - 1 along each axis (4 disjoint quadrants per 50%-overlapping tile)
+                # Pass 1: count total cells per tile across all 4 quadrants before applying >= 64 filter (O(#tiles), zero per-tile Python dict blowup)
+                pass_keys: list[tuple[np.ndarray, np.ndarray]] = []
+                uk_parts: list[np.ndarray] = []
+                cnt_parts: list[np.ndarray] = []
                 for ox in (0, -1):
                     tx = t_coord[:, 0] + ox
                     for oy in (0, -1):
@@ -991,18 +994,43 @@ class NyquistGrid:
                             continue
                         idx_ok = np.where(ok)[0]
                         keys = tx[idx_ok] * m1 + ty[idx_ok]
-                        ord_k = np.argsort(keys)
-                        ks = keys[ord_k]; io = idx_ok[ord_k]
-                        uk, st, cnt = np.unique(ks, return_index=True, return_counts=True)
-                        for k_i, s_i, c_i in zip(uk, st, cnt):
-                            if c_i < 64:
-                                continue
-                            tk = (int(k_i // m1), int(k_i % m1))
-                            tile_dict.setdefault(tk, []).append(io[s_i : s_i + c_i])
+                        pass_keys.append((idx_ok, keys))
+                        uk, cnt = np.unique(keys, return_counts=True)
+                        uk_parts.append(uk)
+                        cnt_parts.append(cnt)
+
+                chosen_keys = np.empty(0, dtype=np.int64)
+                if uk_parts:
+                    all_uk = np.concatenate(uk_parts)
+                    all_cnt = np.concatenate(cnt_parts)
+                    uniq_tiles, inv_t = np.unique(all_uk, return_inverse=True)
+                    tot_cnt = np.bincount(inv_t, weights=all_cnt).astype(np.int64)
+                    keep_t = tot_cnt >= 64
+                    if np.any(keep_t):
+                        cand_keys = uniq_tiles[keep_t]
+                        cand_cnt = tot_cnt[keep_t]
+                        top_ord = np.argsort(-cand_cnt, kind="mergesort")[:16]
+                        chosen_keys = cand_keys[top_ord]
+
+                # Pass 2: gather cell indices only for the <= 16 chosen tiles
+                tile_cells: dict[int, list[np.ndarray]] = {int(k): [] for k in chosen_keys}
+                if len(chosen_keys) > 0:
+                    chosen_sorted = np.sort(chosen_keys)
+                    for idx_ok, keys in pass_keys:
+                        pos = np.searchsorted(chosen_sorted, keys)
+                        in_chosen = (pos < len(chosen_sorted)) & (chosen_sorted[np.minimum(pos, len(chosen_sorted) - 1)] == keys)
+                        if not np.any(in_chosen):
+                            continue
+                        sub_idx = idx_ok[in_chosen]
+                        sub_keys = keys[in_chosen]
+                        for k_val in np.unique(sub_keys):
+                            tile_cells[int(k_val)].append(sub_idx[sub_keys == k_val])
+
                 # Build Hann-windowed bilinear index tables for up to 16 most populated tiles (O(N), full Nyquist in 2D!)
-                tile_items = sorted(tile_dict.items(), key=lambda kv: -sum(len(a) for a in kv[1]))[:16]
                 hann1 = np.hanning(tile_d)
-                for (tx_i, ty_i), parts in tile_items:
+                for k_val in chosen_keys:
+                    tx_i, ty_i = int(k_val // m1), int(k_val % m1)
+                    parts = tile_cells[int(k_val)]
                     c_ids = np.unique(np.concatenate(parts))
                     lx = u_global[c_ids, 0] - tx_i * self._tile_stride
                     ly = u_global[c_ids, 1] - ty_i * self._tile_stride

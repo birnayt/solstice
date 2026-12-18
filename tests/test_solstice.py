@@ -729,3 +729,24 @@ def test_multi_sample_domain_transform_matches_fit_under_batch_shift():
     r_one = m_one.fit(X[:len(c0)], c0, n_domains=2)
     r_one_shifted = m_one.transform(X[len(c0):], c0, samples_new=np.full(len(c0), "s1"))
     assert adjusted_rand_score(r_one.domains, r_one_shifted.domains) > 0.99
+
+
+def test_welch_nyquist_grid_thresholds_full_tile_count_not_per_quadrant():
+    """Verify Welch tiling counts cells across all 4 disjoint quadrants before >=64 filtering and recovers periodic peaks."""
+    from solstice.geometry import NyquistGrid
+
+    rng = np.random.default_rng(507)
+    # Wide 2650x2650 slide with h0=10 -> dx=5, dims>512 -> use_welch=True (tile_d=256 => 1280x1280 tile, 640x640 quadrant).
+    # With N=700, interior tiles hold ~160 cells (>=64) while each 640x640 quadrant holds ~40 cells (<64).
+    coords = rng.uniform(0.0, 2650.0, size=(700, 2))
+    ng = NyquistGrid(coords, h0=10.0, L_omega=3748.0, max_dim=512)
+    assert ng.use_welch is True
+    assert len(ng._welch_tiles) > 0, "Welch tiling dropped all tiles with >=64 cells due to per-quadrant filtering"
+    u_glob = (coords - coords.min(axis=0, keepdims=True)) / ng.dx
+    for c_ids, _, _ in ng._welch_tiles:
+        assert len(c_ids) >= 64
+        span_u = np.ptp(u_glob[c_ids], axis=0)
+        assert np.all(span_u <= ng.shape[0]), f"Merged Welch tile exceeded tile_d bounds: {span_u}"
+    wave = np.sin(2.0 * np.pi * coords[:, 0] / 80.0)
+    P_wave = ng.power_spectrum_1d(wave)
+    assert float(np.max(P_wave)) > 20.0 * float(np.median(P_wave))
